@@ -1,0 +1,559 @@
+// Checks on how a function updates a value in place: an `inout` parameter that
+// is only written (§4.4), and a match that rebuilds the variant it reads
+// (§4.6).
+use @vesper-std/arena::idx_from_raw;
+use @vesper-std/sugar::guard;
+use @vesper/ast::{
+    AdtNode,
+    Ast,
+    EX_CALL,
+    EX_FIELD,
+    EX_NAME,
+    EffectsNode,
+    ExprNode,
+    FieldNode,
+    FnNode,
+    ItemNode,
+    PAT_CONSTRUCTOR,
+    PatNode,
+    VariantNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+};
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/check-lower-input::lint_input::lint_checked_parameter_type;
+use @vesper/front::Tokens;
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::{CheckedRule, FipCheck, ModeCheck, check_id};
+use self::check_support::{
+    Checks,
+    EX_ASSIGN,
+    EX_BLOCK,
+    EX_MATCH,
+    ITEM_ADT,
+    PAIR_SECOND,
+    PAIR_WORDS,
+    PAT_BIND,
+    PAT_WILD,
+    STMT_EXPR,
+    STMT_LET,
+    advise,
+    argument,
+    balanced,
+    exits,
+    has_comment,
+    is_binary,
+    is_scalar,
+    next_is,
+    parameter,
+    put,
+    put_expr,
+    put_range,
+    repair,
+    root_name,
+    same_bytes,
+    significant,
+    spells,
+    squeeze_expr,
+    statement,
+    text_is,
+    token_is,
+    type_head,
+    type_of,
+    uses,
+    writes_through_calls,
+};
+use self::idioms::{IdiomFinding, token_at};
+
+const INDENT_STEP: Str = "    ";
+
+// The fields of the struct whose checked type is named `head`.
+fn struct_fields(in ast: Ast, in world: LintWorld, head: u32) -> ChunkSeq[u32] {
+    let mut fields = ChunkSeq::new[u32]();
+    for i in 0..ast.m_items.len() {
+        let item = ast.items.get_or(
+            idx_from_raw[ItemNode](ast.m_items.try_get(i).unwrap_or(none())),
+            ItemNode { kind: 0, node: none() },
+        );
+        if item.kind != ITEM_ADT {
+            continue;
+        }
+        if let Option::Some(adt) = ast.adts.get(idx_from_raw[AdtNode](item.node)) {
+            if adt.is_enum || list_len(in ast, adt.variants) != 1 {
+                continue;
+            }
+            let name = lint_name_bytes(in ast, adt.name);
+            if !world.l.ctx.names.spells(head, in name.as_slice()) {
+                continue;
+            }
+            if let Option::Some(variant) = ast.variants.get(
+                idx_from_raw[VariantNode](list_at(in ast, adt.variants, 0)),
+            ) {
+                for j in 0..list_len(in ast, variant.fields) {
+                    if let Option::Some(field) = ast.fields.get(
+                        idx_from_raw[FieldNode](list_at(in ast, variant.fields, j)),
+                    ) {
+                        fields.push(field.name);
+                    }
+                }
+            }
+        }
+    }
+    fields
+}
+
+// Whether the body's top-level statements assign every field of `name` before
+// anything reads it.
+fn only_assigned(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    body: u32,
+    name: u32,
+    in fields: Slice[u32],
+) -> bool {
+    let block = expr_at(in ast, body);
+    if block.kind != EX_BLOCK || exits(in ast, body) {
+        return false;
+    }
+    let mut set = ChunkSeq::new[bool]();
+    set.resize(fields.len(), false);
+    let mut whole = false;
+    let mut targets: u64 = 0;
+    let count = list_len(in ast, block.a);
+    for i in 0..count +% 1 {
+        let id = if i < count {
+            let s = statement(in ast, block, i);
+            if s.kind == STMT_EXPR { s.value } else { none() }
+        } else {
+            block.b
+        };
+        if id == none() {
+            continue;
+        }
+        let e = expr_at(in ast, id);
+        if e.kind != EX_ASSIGN {
+            continue;
+        }
+        let target = expr_at(in ast, e.b);
+        if root_name(in ast, e.b) != name
+            || !next_is(in tokens, in bytes, widen_u64(target.end), in "=")
+        {
+            continue;
+        }
+        if target.kind == EX_NAME {
+            whole = true;
+        } else if target.kind == EX_FIELD && expr_at(in ast, target.a).kind == EX_NAME {
+            for f in 0..fields.len() {
+                if fields.try_get(f) == Option::Some(target.b) {
+                    let _ = set.try_set(f, true);
+                }
+            }
+        } else {
+            return false;
+        }
+        targets = targets +% 1;
+    }
+    if uses(in ast, body, name) != targets {
+        return false;
+    }
+    if whole {
+        return true;
+    }
+    for f in 0..set.len() {
+        if set.try_get(f) != Option::Some(true) {
+            return false;
+        }
+    }
+    !set.is_empty()
+}
+
+// Whether the function's row names an effect or a row variable, so that it may
+// abort before it writes.
+fn declares_effects(in ast: Ast, f: FnNode) -> bool {
+    match ast.effects.get(idx_from_raw[EffectsNode](f.effects)) {
+        Option::Some(row) => row.tail != none() || list_len(in ast, row.instances) != 0,
+        Option::None => false,
+    }
+}
+
+// A private function that only writes a struct it borrows `inout` can take it
+// `out`. The callers' rewrite leaves a `let` without a value, which `vesper run`
+// refuses in a package, so this is advice.
+pub fn write_only_parameters(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    if declares_effects(in ast, f) {
+        return;
+    }
+    for i in 0..ast.m_public.len() {
+        if ast.m_public.try_get(i) == Option::Some(f.name) {
+            return;
+        }
+    }
+    let function = lint_name_bytes(in ast, f.name);
+    for i in 0..list_len(in ast, f.params) {
+        let p = parameter(in ast, f, i);
+        let start = widen_u64(p.start);
+        let keyword = token_at(in tokens, start);
+        if !token_is(in tokens, in bytes, keyword, in "inout")
+            || p.projections != none() && list_len(in ast, p.projections) != 0
+        {
+            continue;
+        }
+        let ty = lint_checked_parameter_type(in world, in function.as_slice(), i);
+        let head = type_head(in world, ty);
+        if head == 0 {
+            continue;
+        }
+        let fields = struct_fields(in ast, in world, head);
+        if fields.is_empty()
+            || !only_assigned(in ast, in tokens, in bytes, f.body, p.name, in fields.as_slice())
+        {
+            continue;
+        }
+        advise(
+            inout found,
+            check_id(CheckedRule::Mode, ModeCheck::WriteOnlyInout),
+            fi,
+            start,
+            widen_u64(p.end),
+        );
+    }
+}
+
+// The leading blanks of the line that holds byte `at`.
+fn indentation(in bytes: Slice[u8], at: u64) -> ChunkSeq[u8] {
+    let mut start = at;
+    while start > 0 && !bytes[(start -% 1)..start].eq(in "\n".as_bytes()) {
+        start = start -% 1;
+    }
+    let mut end = start;
+    while end < bytes.len() && bytes[end..(end +% 1)].eq(in " ".as_bytes()) {
+        end = end +% 1;
+    }
+    let mut o = ChunkSeq::new[u8]();
+    put_range(inout o, in bytes, start, end);
+    o
+}
+
+// The text of a variant before its arguments.
+fn constructor_head(in text: Slice[u8]) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    for i in 0..text.len() {
+        if text[i..(i +% 1)].eq(in "(".as_bytes()) {
+            break;
+        }
+        o.extend(in text[i..(i +% 1)]);
+    }
+    o
+}
+
+fn compound(in ast: Ast, value: ExprNode) -> ChunkSeq[u8] {
+    let mut found = ChunkSeq::new[u8]();
+    for op in ["+%", "-%", "*%", "&", "|", "^"] {
+        if is_binary(in ast, value, in op) {
+            put(inout found, in op);
+        }
+    }
+    found
+}
+
+// The names the `fields` of `pattern` bind, when each is a plain binding.
+fn bound_names(in ast: Ast, pattern: PatNode, fields: u64) -> Option[ChunkSeq[u32]] {
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..fields {
+        let sub = pat_at(in ast, list_at(in ast, pattern.b, (i *% PAIR_WORDS) +% PAIR_SECOND));
+        if sub.kind != PAT_BIND {
+            return Option::None;
+        }
+        names.push(sub.a);
+    }
+    Option::Some(names)
+}
+
+// The block that does in place what the arm's rebuilt variant does, or nothing
+// when the arm does more than that.
+fn arm_in_place(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    scrutinee: u32,
+    pattern: u32,
+    body: u32,
+    in indent: ChunkSeq[u8],
+    inout o: ChunkSeq[u8],
+) -> bool {
+    let p = pat_at(in ast, pattern);
+    let value_id = sole_value(in ast, body);
+    if value_id == none() {
+        return false;
+    }
+    let value = expr_at(in ast, value_id);
+    let written = squeeze_expr(in tokens, in bytes, value);
+    let mut shown = ChunkSeq::new[u8]();
+    put_range(inout shown, in bytes, widen_u64(p.start), widen_u64(p.end));
+    if p.kind == PAT_WILD {
+        put(inout o, in "{}");
+        return value.kind == EX_NAME && value.a == scrutinee;
+    }
+    if p.kind != PAT_CONSTRUCTOR {
+        return false;
+    }
+    let fields = list_len(in ast, p.b) / PAIR_WORDS;
+    if fields == 0 {
+        put(inout o, in "{}");
+        return text_is_bytes(in written, in shown);
+    }
+    if value.kind != EX_CALL || list_len(in ast, value.c) != fields {
+        return false;
+    }
+    let pattern_head = constructor_head(in shown.as_slice());
+    let value_head = constructor_head(in written.as_slice());
+    if !same_bytes(in pattern_head, in value_head) {
+        return false;
+    }
+    guard let Option::Some(names) = bound_names(in ast, p, fields) else {
+        return false;
+    };
+    let mut lines = ChunkSeq::new[u8]();
+    for i in 0..fields {
+        let name = names.try_get(i).unwrap_or(none());
+        let passed = argument(in ast, value, i);
+        let given = expr_at(in ast, passed.expr);
+        if passed.pass != 0 {
+            return false;
+        }
+        if given.kind == EX_NAME && given.a == name {
+            continue;
+        }
+        // A changed field reads only its own binding, so the order of the
+        // updates does not matter.
+        for j in 0..fields {
+            let other = names.try_get(j).unwrap_or(none());
+            if j != i && uses(in ast, passed.expr, other) != 0 {
+                return false;
+            }
+        }
+        if uses(in ast, passed.expr, scrutinee) != 0
+            || writes_through_calls(in ast, passed.expr)
+            || !is_scalar(in world, type_of(in world, given))
+        {
+            return false;
+        }
+        let bound = lint_name_bytes(in ast, name);
+        lines.extend(in indent.as_slice());
+        put(inout lines, in INDENT_STEP);
+        put(inout lines, in INDENT_STEP);
+        lines.extend(in bound.as_slice());
+        let op = compound(in ast, given);
+        let own = if op.is_empty() {
+            false
+        } else {
+            let left = expr_at(in ast, given.b);
+            left.kind == EX_NAME && left.a == name && uses(in ast, given.c, name) == 0
+        };
+        if own {
+            put(inout lines, in " ");
+            lines.extend(in op.as_slice());
+            put(inout lines, in "= ");
+            put_expr(inout lines, in bytes, expr_at(in ast, given.c));
+        } else {
+            put(inout lines, in " = ");
+            put_expr(inout lines, in bytes, given);
+        }
+        put(inout lines, in ";\n");
+    }
+    if lines.is_empty() {
+        put(inout o, in "{}");
+    } else {
+        put(inout o, in "{\n");
+        o.extend(in lines.as_slice());
+        o.extend(in indent.as_slice());
+        put(inout o, in INDENT_STEP);
+        put(inout o, in "}");
+    }
+    true
+}
+
+fn text_is_bytes(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    a.as_slice().eq(in b.as_slice())
+}
+
+// The one expression of a block that holds nothing else.
+fn sole_value(in ast: Ast, id: u32) -> u32 {
+    if id == none() {
+        return none();
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_BLOCK {
+        id
+    } else if list_len(in ast, e.a) == 0 {
+        e.b
+    } else {
+        none()
+    }
+}
+
+// `x = match x { V(a) => V(a +% 1), .. }` updates `x` in place.
+fn rebuild_match(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    let target = expr_at(in ast, e.b);
+    let matched = expr_at(in ast, e.c);
+    if target.kind != EX_NAME || matched.kind != EX_MATCH {
+        return;
+    }
+    let scrutinee = expr_at(in ast, matched.a);
+    if scrutinee.kind != EX_NAME
+        || scrutinee.a != target.a
+        || !next_is(in tokens, in bytes, widen_u64(target.end), in "=")
+    {
+        return;
+    }
+    let start = widen_u64(target.start);
+    let mut end = widen_u64(matched.end);
+    let after = significant(in tokens, token_at(in tokens, end));
+    if token_is(in tokens, in bytes, after, in ";") {
+        end = token_end(in tokens, after);
+    }
+    let indent = indentation(in bytes, start);
+    let spelled = lint_name_bytes(in ast, target.a);
+    let mut text = ChunkSeq::new[u8]();
+    put(inout text, in "match inout ");
+    text.extend(in spelled.as_slice());
+    put(inout text, in " {\n");
+    let arms = list_len(in ast, matched.b) / PAIR_WORDS;
+    let mut rebuilt: u64 = 0;
+    for i in 0..arms {
+        let pattern = list_at(in ast, matched.b, i *% PAIR_WORDS);
+        let body = list_at(in ast, matched.b, (i *% PAIR_WORDS) +% PAIR_SECOND);
+        let p = pat_at(in ast, pattern);
+        text.extend(in indent.as_slice());
+        put(inout text, in INDENT_STEP);
+        put_range(inout text, in bytes, widen_u64(p.start), widen_u64(p.end));
+        put(inout text, in " => ");
+        if !arm_in_place(
+            in ast,
+            in world,
+            in tokens,
+            in bytes,
+            target.a,
+            pattern,
+            body,
+            in indent,
+            inout text,
+        ) {
+            return;
+        }
+        if p.kind == PAT_CONSTRUCTOR && list_len(in ast, p.b) != 0 {
+            rebuilt = rebuilt +% 1;
+        }
+        put(inout text, in ",\n");
+    }
+    if rebuilt == 0 {
+        return;
+    }
+    text.extend(in indent.as_slice());
+    put(inout text, in "}");
+    if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
+        advise(
+            inout checks.found,
+            check_id(CheckedRule::Fip, FipCheck::RebuiltVariant),
+            fi,
+            start,
+            end,
+        );
+    } else {
+        repair(
+            inout checks,
+            check_id(CheckedRule::Fip, FipCheck::RebuiltVariant),
+            fi,
+            start,
+            end,
+            in text.as_slice(),
+        );
+    }
+}
+
+// `let Box(v) = b;` followed by `b = Box::new(..)` allocates the box again.
+fn rebox(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    block: ExprNode,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let count = list_len(in ast, block.a);
+    for i in 0..count {
+        let taken = statement(in ast, block, i);
+        if taken.kind != STMT_LET || taken.pat == none() || taken.value == none() {
+            continue;
+        }
+        let source = expr_at(in ast, taken.value);
+        let pattern = pat_at(in ast, taken.pat);
+        if source.kind != EX_NAME
+            || pattern.kind != PAT_CONSTRUCTOR
+            || !spells(in ast, pattern.a, in "Box")
+        {
+            continue;
+        }
+        for j in (i +% 1)..count {
+            let put_back = statement(in ast, block, j);
+            if put_back.kind != STMT_EXPR {
+                continue;
+            }
+            let e = expr_at(in ast, put_back.value);
+            if e.kind != EX_ASSIGN || root_name(in ast, e.b) != source.a {
+                continue;
+            }
+            let made = expr_at(in ast, e.c);
+            let written = squeeze_expr(in tokens, in bytes, made);
+            let head = constructor_head(in written.as_slice());
+            if text_is(in head, in "Box::new") {
+                let start = widen_u64(expr_at(in ast, e.b).start);
+                advise(
+                    inout found,
+                    check_id(CheckedRule::Fip, FipCheck::ReallocatedBox),
+                    fi,
+                    start,
+                    widen_u64(made.end),
+                );
+            }
+            break;
+        }
+    }
+}
+
+pub fn mode_expression(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    if e.kind == EX_ASSIGN {
+        rebuild_match(in ast, in world, in tokens, in bytes, fi, e, inout checks);
+    } else if e.kind == EX_BLOCK {
+        rebox(in ast, in tokens, in bytes, fi, e, inout checks.found);
+    }
+}

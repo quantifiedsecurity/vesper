@@ -290,6 +290,9 @@ struct Task {
     by_key: ChunkSeq[u64],
     // the trace host's entry instance index, or NONE32
     trace_entry: u32,
+    // whether the build is optimized, so non-boundary instances take their
+    // internal conventions
+    optimize: bool,
 }
 
 impl Task {
@@ -679,7 +682,12 @@ fn expanded_graphs(
         if inst.op != Op::Call {
             continue;
         }
-        let g = graph_of.try_get(w(n32(p.op(inst.a)))).unwrap_or(0);
+        let callee = if is_method_site(in names, in p, in nested, j) {
+            n32(nested.try_get(inc(j *% NESTED_SITE_WORDS)).unwrap_or(0) -% 1)
+        } else {
+            n32(p.op(inst.a))
+        };
+        let g = graph_of.try_get(w(callee)).unwrap_or(0);
         if g != 0 {
             add_graph(g -% 1, inout graphs);
         }
@@ -1568,6 +1576,7 @@ fn plain_call(
             k,
             b,
             in p,
+            in task,
             in f,
             info,
             fails,
@@ -1675,7 +1684,20 @@ fn plain_call(
             && !handle_type(inout t, k, param_ty)
             && !slice_type(in t, b, param_ty)
             && scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param_ty);
-        if !whole_local && !lent_place && !lent_seq_field && !lent_view && !lent_scalar_field {
+        // A fixed array element at an index that names no field has no place
+        // either; the planner lends its address (`body_element_loan` of
+        // @vesper/codegen-scalar) and refuses any other such scalar.
+        let lent_element = pass == PASS_INOUT
+            && param == PASS_INOUT
+            && p.op(add(at, ARG_ROOT)) == 0
+            && scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param_ty);
+        if !whole_local
+            && !lent_place
+            && !lent_seq_field
+            && !lent_view
+            && !lent_scalar_field
+            && !lent_element
+        {
             return NO_CALLEE;
         }
     }
@@ -1858,8 +1880,9 @@ fn value_word(
 // `Codegen::dyn_call_word` of src/dyn_trait/native.rs: the callee word of a
 // call of vtable stub `callee`: `DYN_CALL` and its slot when the body hook
 // can emit the call (a boxed receiver, scalar `in` arguments and a scalar
-// result, no failure or handler effect), with `DYN_SINK` for a receiver
-// passed `sink`.
+// result, no handler effect), with `DYN_SINK` for a receiver passed `sink`,
+// and `FAIL_CALL` and `STATUS_CALL` for a method that only fails, as a
+// direct call of a `fail_only` callee has them.
 fn dyn_call_word(
     inout ls: Layouts,
     inout t: Types,
@@ -1869,6 +1892,7 @@ fn dyn_call_word(
     k: Syms,
     b: Builtins,
     in p: Program,
+    in task: Task,
     in f: Conc,
     info: FnInfo,
     fails: bool,
@@ -1880,8 +1904,7 @@ fn dyn_call_word(
     let row = t.row(info.row);
     if capability != 0
         || row.tail != 0
-        || row.n != 0
-        || fails
+        || (row.n != 0 && !fails)
         || nargs != w(info.param_count)
         || nargs == 0
         || specialized(inout t, in names, in wd, k, in f)
@@ -1913,6 +1936,31 @@ fn dyn_call_word(
             || !scalar_type(inout ls, inout t, inout names, in wd, in d, k, b, in f, param.ty)
         {
             return NO_CALLEE;
+        }
+    }
+    if fails {
+        flags |= FAIL_CALL;
+        // Every method a slot holds has the stub's effects, so its
+        // convention: the tag comes back in a register or in the record.
+        let mut abi = default_abi();
+        let mut errs = Errs { text: ChunkSeq::new[u8]() };
+        if task.optimize
+            && !internal(
+                inout ls,
+                inout t,
+                inout names,
+                in wd,
+                in d,
+                k,
+                in f,
+                inout abi,
+                inout errs,
+            )
+        {
+            return NO_CALLEE;
+        }
+        if abi.status {
+            flags |= STATUS_CALL;
         }
     }
     DYN_CALL | flags | d.stub_slot(callee)
@@ -2182,6 +2230,39 @@ fn graph_calls(
     // resolves them (`nested_calls`).
     let nested_locals = with_handle_aliases(in p, f, in locals);
     let sites = nested_sites(nested);
+    // The slot callees of the vtables its `Box::new`s of a `dyn` build
+    // (#3987), in instruction order, then those of the methods the calls of
+    // stubs below may run.
+    let mut tables: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut table_count: u64 = 0;
+    for bi in f.b0..add(f.b0, f.bc) {
+        let block = p.block(bi);
+        for ii in block.i0..add(block.i0, block.ic) {
+            let inst = p.inst(ii);
+            if inst.op == Op::Fip {
+                let before = tables.len();
+                vtable_slots(
+                    inout ls,
+                    inout t,
+                    inout names,
+                    in wd,
+                    in d,
+                    k,
+                    in p,
+                    in task,
+                    f,
+                    in vars,
+                    inst.a,
+                    inst.ty,
+                    inout tables,
+                );
+                if tables.len() != before {
+                    table_count = inc(table_count);
+                }
+            }
+        }
+    }
+    let nested_from = o.len();
     for j in 0..sites {
         let at = j *% NESTED_SITE_WORDS;
         let ii = nested.try_get(at).unwrap_or(0);
@@ -2196,6 +2277,29 @@ fn graph_calls(
         let foreign = inst.op == Op::Call
             && names.has_prefix(n32(p.op(inst.a)), in FOREIGN_EFFECT_PREFIX.as_bytes());
         let handed = nested.try_get(inc(at)).unwrap_or(NO_TARGET);
+        if is_method_site(in names, in p, in nested, j) {
+            let word = method_site_word(
+                inout ls,
+                inout t,
+                inout names,
+                in wd,
+                in d,
+                k,
+                in p,
+                in task,
+                p.function(owner),
+                in site_vars,
+                inst.a,
+                n32(handed -% 1),
+                table_count,
+                inout tables,
+            );
+            if word != NO_CALLEE {
+                table_count = inc(table_count);
+            }
+            o.push(word);
+            continue;
+        }
         if foreign && handed != NO_TARGET {
             o.push(trampoline_of(in t, inout names, in task, handed));
             continue;
@@ -2205,7 +2309,7 @@ fn graph_calls(
         } else {
             0
         };
-        o.push(plain_call(
+        let word = plain_call(
             inout ls,
             inout t,
             inout names,
@@ -2223,7 +2327,12 @@ fn graph_calls(
             nested.try_get(inc(at)).unwrap_or(NO_TARGET),
             nested.try_get(add(at, NESTED_SITE_BOUND)).unwrap_or(0),
             fields,
-        ));
+        );
+        // The body emits nothing of a method no object runs, so a call in it
+        // of an instance the program does not reach needs no callee.
+        let dead = word == NO_CALLEE
+            && under_dead_method(in names, in p, in nested, j, in o.as_slice(), nested_from);
+        o.push(if dead { VTABLE_SITE } else { word });
     }
     // Then the callee words of the functions held as values, each after its
     // name (`value_targets`), counted with the nested calls.
@@ -2247,33 +2356,8 @@ fn graph_calls(
             values = add(values, VALUE_WORDS);
         }
     }
-    let vtables_from = o.len();
-    // Then the slot callees of the vtables its `Box::new`s of a `dyn` build
-    // (#3987), in instruction order.
-    for bi in f.b0..add(f.b0, f.bc) {
-        let block = p.block(bi);
-        for ii in block.i0..add(block.i0, block.ic) {
-            let inst = p.inst(ii);
-            if inst.op == Op::Fip {
-                vtable_slots(
-                    inout ls,
-                    inout t,
-                    inout names,
-                    in wd,
-                    in d,
-                    k,
-                    in p,
-                    in task,
-                    f,
-                    in vars,
-                    inst.a,
-                    inst.ty,
-                    inout o,
-                );
-            }
-        }
-    }
-    let vtable_words = o.len() -% vtables_from;
+    let vtable_words = tables.len();
+    o.extend(in tables.as_slice());
     let ok = o.try_set(
         at,
         n
@@ -2358,6 +2442,14 @@ fn site_instance_vars(
     in vars: IVars,
 ) -> IVars {
     let parent = nested.try_get(add(j *% NESTED_SITE_WORDS, NESTED_SITE_PARENT)).unwrap_or(0);
+    if is_method_site(in names, in p, in nested, j) {
+        // A method site stands in the graph of the stub call it lists under.
+        return if parent == 0 || parent >= NESTED_PARENT_OWN {
+            vars.copy_of()
+        } else {
+            site_instance_vars(inout t, in names, in d, in p, in nested, parent -% 1, in vars)
+        };
+    }
     if parent == 0 {
         return vars.copy_of();
     }
@@ -2372,6 +2464,10 @@ fn site_instance_vars(
         );
     }
     let at = parent -% 1;
+    // A method has no type parameters.
+    if is_method_site(in names, in p, in nested, at) {
+        return ivars_new();
+    }
     let outer = site_instance_vars(inout t, in names, in d, in p, in nested, at, in vars);
     let x = nested.try_get(at *% NESTED_SITE_WORDS).unwrap_or(0);
     inline_instance_vars(inout t, in names, in d, in p, x, in outer)
@@ -2467,6 +2563,7 @@ pub fn call_words_nested_bytes(in bytes: Slice[u8], in nested: Slice[u64]) -> Ch
             abis: ChunkSeq::new[FnAbi](),
             by_key: ChunkSeq::new[u64](),
             trace_entry: NONE32,
+            optimize: spec.optimize,
         };
         // `NativeAbi::plan`: an optimized build gives every non-boundary
         // instance its internal convention.
@@ -2632,6 +2729,8 @@ const DYN_CALL: u64 = 2199023255552;
 const DYN_SINK: u64 = 4398046511104;
 // The pool label of `Box::new`'s `Op::Fip` (`fip::BOX_NEW`).
 const BOX_NEW_LABEL: Str = "BoxNew";
+// A vtable stub's name starts `vtable$` (`dyn_trait::VTABLE_STUB`).
+const VTABLE_STUB: Str = "vtable$";
 
 // `Codegen::dyn_box_slot_words` of src/dyn_trait/native.rs: for a
 // `Box::new` typed `Box[dyn T]` at instruction operands `a`, a site word
@@ -2678,6 +2777,21 @@ fn vtable_slots(
         o.push(VTABLE_SITE);
         return;
     }
+    vtable_words(inout ls, inout t, inout names, in wd, in d, k, in task, row_index, inout o);
+}
+
+// The site words of vtable row `row_index`: see `vtable_slots`.
+fn vtable_words(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    in task: Task,
+    row_index: u32,
+    inout o: ChunkSeq[u64],
+) {
     let row = d.vtable_row(w(row_index));
     o.push(VTABLE_SITE | w(row.method_count));
     for i in 0..w(row.method_count) {
@@ -2692,6 +2806,104 @@ fn vtable_slots(
             d.method(add(w(row.method_start), i)),
         ));
     }
+}
+
+// Whether nested site `j` is one method a call of a vtable stub may run: its
+// instruction is the call and its target the method (@vesper/codegen-scalar
+// `dyn_methods`).
+fn is_method_site(in names: Names, in p: Program, in nested: Slice[u64], j: u64) -> bool {
+    let at = j *% NESTED_SITE_WORDS;
+    let inst = p.inst(nested.try_get(at).unwrap_or(0));
+    inst.op == Op::Call
+        && nested.try_get(inc(at)).unwrap_or(NO_TARGET) != NO_TARGET
+        && names.has_prefix(n32(p.op(inst.a)), in VTABLE_STUB.as_bytes())
+}
+
+// Whether nested site `j` sits in the graph of a method site that has no
+// vtable, whose word in `o` (the sites' words start at `from`) is
+// `NO_CALLEE`.
+fn under_dead_method(
+    in names: Names,
+    in p: Program,
+    in nested: Slice[u64],
+    j: u64,
+    in o: Slice[u64],
+    from: u64,
+) -> bool {
+    let mut site = j;
+    loop {
+        let parent = nested.try_get(add(site *% NESTED_SITE_WORDS, NESTED_SITE_PARENT))
+            .unwrap_or(0);
+        if parent == 0 || parent >= NESTED_PARENT_OWN {
+            return false;
+        }
+        site = parent -% 1;
+        if is_method_site(in names, in p, in nested, site)
+            && o.try_get(add(from, site)).unwrap_or(0) == NO_CALLEE
+        {
+            return true;
+        }
+    }
+}
+
+// The word of a method site: `method` is one the stub call at operands `a`
+// of graph `f` may run, under `f`'s type arguments `vars`. It names the
+// vtable a box must hold for it to run, `VTABLE_SITE` and the index of the
+// vtable site appended to `tables` (which holds `count`), or is `NO_CALLEE`
+// when no box of the receiver's type can hold it.
+fn method_site_word(
+    inout ls: Layouts,
+    inout t: Types,
+    inout names: Names,
+    in wd: World,
+    in d: Calls,
+    k: Syms,
+    in p: Program,
+    in task: Task,
+    f: FnRow,
+    in vars: IVars,
+    a: u64,
+    method: u32,
+    count: u64,
+    inout tables: ChunkSeq[u64],
+) -> u64 {
+    let receiver = match header_value_type(in p, f, p.op(add(add(a, CALL_ARGS_AT), 1))) {
+        Option::Some(v) => {
+            let subst = vars.vars();
+            substitute(inout t, v, in subst) |> default_type(inout t, _)
+        },
+        Option::None => return NO_CALLEE,
+    };
+    let object = boxed_object(in t, k, receiver);
+    if object == NONE32 {
+        return NO_CALLEE;
+    }
+    let none = ivars_new();
+    let target = concrete(inout t, inout names, in d, method, in none);
+    if target.params.is_empty() {
+        return NO_CALLEE;
+    }
+    let actual = default_type(inout t, target.param(0).ty);
+    let row_index = vtable(inout t, in d, object, actual);
+    if row_index == NONE32 {
+        return NO_CALLEE;
+    }
+    let row = d.vtable_row(w(row_index));
+    let mut slotted = false;
+    for i in 0..w(row.method_count) {
+        slotted = slotted || d.method(add(w(row.method_start), i)).name == method;
+    }
+    // A vtable no reached code builds is never in a box, and its methods
+    // have no instances to call.
+    let mut built = false;
+    for i in 0..task.found.tables.len() {
+        built = built || task.found.tables.try_get(i).unwrap_or(NONE32) == row_index;
+    }
+    if !slotted || !built {
+        return NO_CALLEE;
+    }
+    vtable_words(inout ls, inout t, inout names, in wd, in d, k, in task, row_index, inout tables);
+    VTABLE_SITE | count
 }
 
 // One slot of a vtable: the method instance's function id, flagged when its

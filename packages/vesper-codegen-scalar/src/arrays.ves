@@ -18,7 +18,7 @@ use super::Gen;
 // A `Handle`'s operands: the "has state" flag, then the state value (a
 // value-tagged 0 when there is none).
 const HANDLE_STATE_VALUE: u64 = 1;
-use super::body::{Header, LANE_I64, LANE_PRODUCT, NO_RAISE, PASS_IN, PASS_SINK};
+use super::body::{Header, LANE_I128, LANE_I64, LANE_PRODUCT, NO_RAISE, PASS_IN, PASS_SINK};
 use super::tables::{
     BINARY_LEFT,
     BINARY_RIGHT,
@@ -41,14 +41,15 @@ const READ_PROJECTIONS: u64 = 3;
 const WRITE_ASSIGN: u64 = 1;
 const WRITE_VALUE: u64 = 2;
 const PAIR_LEN: u64 = 2;
-// An element write's arithmetic (`array_write_op`): a plain store, or
-// the operator of a compound write (`+=`, `-=` and `*=`, the forms the
-// parser takes on an element), numbered as `checked_arithmetic`'s overflow
-// tests in the emitter.
+// An element write's arithmetic (`array_write_op`): a plain store, `+=`,
+// `-=` or `*=` of a word, numbered as `checked_arithmetic`'s overflow tests
+// in the emitter, or any other compound write (`AW_OP`, whose words name a
+// `WOP_*` as a local's compound write does).
 pub const AW_STORE: u64 = 0;
 pub const AW_ADD: u64 = 1;
 pub const AW_SUB: u64 = 2;
 pub const AW_MUL: u64 = 3;
+pub const AW_OP: u64 = 4;
 const PAIR_INDEX: u64 = 1;
 const PAIR_ELEMENT: u64 = 2;
 
@@ -233,16 +234,30 @@ impl Gen {
         if !self.array_elements(local_ty, inout len, inout lane, inout stride) {
             return false;
         }
+        // A compound write's value need not have the element's type: a
+        // shift's amount is any integer.
+        let elem_ty = if write_op == AW_STORE {
+            value_ty
+        } else {
+            let array_ty = default_type(inout self.ctx.types, local_ty);
+            default_type(inout self.ctx.types, self.ctx.types.arg(array_ty, 0))
+        };
         if self.body_lane(index_ty) != LANE_I64
-            || self.body_lane(value_ty) != lane
+            || self.body_lane(elem_ty) != lane
+            || (write_op == AW_STORE && self.body_lane(value_ty) != lane)
+            || self.body_kind(elem_ty) == NONE64
             || self.body_kind(value_ty) == NONE64
         {
             return false;
         }
-        let ik = self.kind_of(value_ty);
-        if write_op != AW_STORE && (lane != LANE_I64 || ik == 0) {
-            return false;
-        }
+        let ik = self.kind_of(elem_ty);
+        // `+=`, `-=` and `*=` of an integer word have their own words.
+        let word_arithmetic = write_op != AW_OP && lane == LANE_I64 && ik != 0;
+        let form = if write_op == AW_STORE || word_arithmetic {
+            write_op
+        } else {
+            AW_OP
+        };
         let here = self.table_def(f, widen_u64(i.dest));
         let check = self.array_index_check(f, here, self.program.op(add(t.a, PAIR_INDEX)), len);
         extra.push(index);
@@ -254,7 +269,7 @@ impl Gen {
         extra.push(len);
         extra.push(lane);
         extra.push(stride);
-        extra.push(self.body_kind(value_ty));
+        extra.push(self.body_kind(elem_ty));
         let ops_s = self.ops;
         if check == INDEX_UNCHECKED {
             extra.push(INDEX_UNCHECKED);
@@ -266,12 +281,21 @@ impl Gen {
                 return false;
             }
         }
-        // A compound write reads the element, then `checked_arithmetic`'s
-        // overflow test where the checker recorded a possible overflow,
-        // then `binary`, on one-word integers only.
-        extra.push(write_op);
-        if write_op == AW_STORE {
+        // A compound write reads the element, then the checks the checker
+        // recorded, then `binary`.
+        extra.push(form);
+        if form == AW_STORE {
             return true;
+        }
+        if form == AW_OP {
+            let assign = self.array_write_assign(n32(self.program.op(add(i.a, WRITE_ASSIGN))));
+            let mut tail = self.take_words();
+            let wop = self.body_compound_op(in h, i, assign, elem_ty, value_ty, inout tail);
+            extra.push(wop);
+            extra.push(self.body_kind(value_ty));
+            extra.extend(in tail.as_slice());
+            self.recycle_words(sink tail);
+            return wop != 0;
         }
         extra.push(widen_u64(ik));
         if self.ctx.world.may_overflow(i.s0, i.s1) {
@@ -474,9 +498,9 @@ impl Gen {
 impl Gen {
     // The elements of array type `ty` (a homogeneous tuple): their count,
     // their lane and their stride. One-word integer, `bool` and `f64`
-    // elements are words of their lane; a struct or tuple element is a
-    // product of whole words, read and written by copies. False for any
-    // other element.
+    // elements are words of their lane, and `u128` and `i128` elements are
+    // two words of the wide lane; a struct or tuple element is a product of
+    // whole words, read and written by copies. False for any other element.
     fn array_elements(
         inout self,
         ty: u32,
@@ -502,6 +526,7 @@ impl Gen {
         );
         let mut ok = l != NONE32 && self.layouts.node(l).kind == L_PRODUCT;
         let mut element: u32 = NONE32;
+        let mut products = true;
         if ok {
             let node = self.layouts.node(l);
             len = widen_u64(node.n);
@@ -513,24 +538,20 @@ impl Gen {
                     element = lf.ty;
                     stride = size;
                 }
-                if size != stride
-                    || wrapping_u64(widen_i64(lf.offset)) != (k *% stride)
-                    || self.layouts.node(lf.layout).kind != L_PRODUCT
-                {
+                if size != stride || wrapping_u64(widen_i64(lf.offset)) != (k *% stride) {
                     ok = false;
+                }
+                if self.layouts.node(lf.layout).kind != L_PRODUCT {
+                    products = false;
                 }
             }
         }
         self.layouts.reset(mark);
-        if !ok
-            || stride == 0
-            || stride % WORD_BYTES != 0
-            || self.body_lane(element) != LANE_PRODUCT
-        {
+        if !ok || stride == 0 || stride % WORD_BYTES != 0 {
             return false;
         }
-        lane = LANE_PRODUCT;
-        true
+        lane = self.body_lane(element);
+        lane == LANE_I128 || (lane == LANE_PRODUCT && products)
     }
 }
 
@@ -570,26 +591,41 @@ impl Gen {
         if !self.array_prefixed(op) {
             return NONE64;
         }
-        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        self.ctx.names.write(op, inout text);
-        let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        self.ctx.names.write(ops_s.array_prefix, inout prefix);
-        let mut rest: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        for k in prefix.len()..text.len() {
-            match text.try_get(k) {
-                Option::Some(x) => rest.push(x),
-                Option::None => return NONE64,
-            }
-        }
-        let assign = self.ctx.names.lookup(in rest.as_slice());
+        let assign = self.array_write_assign(op);
         if assign == ops_s.plus_eq {
             AW_ADD
         } else if assign == ops_s.minus_eq {
             AW_SUB
         } else if assign == ops_s.star_eq {
             AW_MUL
+        } else if assign == ops_s.slash_eq
+            || assign == ops_s.percent_eq
+            || assign == ops_s.amp_eq
+            || assign == ops_s.pipe_eq
+            || assign == ops_s.caret_eq
+            || assign == ops_s.shl_eq
+            || assign == ops_s.shr_eq
+        {
+            AW_OP
         } else {
             NONE64
         }
+    }
+
+    // The assignment operator of a prefixed element write's operator `op`,
+    // NONE32 when it cannot be read.
+    fn array_write_assign(in self, op: u32) -> u32 {
+        let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.ctx.names.write(op, inout text);
+        let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        self.ctx.names.write(self.ops.array_prefix, inout prefix);
+        let mut rest: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        for k in prefix.len()..text.len() {
+            match text.try_get(k) {
+                Option::Some(x) => rest.push(x),
+                Option::None => return NONE32,
+            }
+        }
+        self.ctx.names.lookup(in rest.as_slice())
     }
 }

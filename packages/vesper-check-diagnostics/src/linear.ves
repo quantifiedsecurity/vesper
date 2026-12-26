@@ -193,6 +193,7 @@ pub const SEQ_WITH_CAPACITY: Str = "ChunkSeq::with_capacity";
 // The place primitives: they move values between places and never abort.
 pub const PLACE_REPLACE: Str = "replace";
 pub const PLACE_SWAP: Str = "swap";
+const TILED_WITH_REGION: Str = "TiledSeq::with_region";
 
 // A binding in scope: its name, whether it is linear, whether the
 // function owns it (a `sink` parameter or a binding of an owned value),
@@ -276,6 +277,11 @@ pub const FINDING_UNDRAINED: u8 = 28;
 // A write to a capture by a closure that owns its captures and is lent
 // `inout` through a `let`.
 pub const FINDING_OWNED_WRITE: u8 = 29;
+// A use of a sequence in the body of the `for p in inout s` loop lending it.
+pub const FINDING_ELEMENT_LOOP: u8 = 30;
+// Two projected arguments of one binding that lend the same field, one of
+// them `inout`: `name` is the binding and `effect` the field.
+pub const FINDING_PROJECTED_OVERLAP: u8 = 31;
 // `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
 // place, or moves it.
 pub const VIEW_SOURCE_WRITTEN: u64 = 0;
@@ -465,8 +471,7 @@ pub fn copy_slice_iter(in ck: Ck, e: u32) -> bool {
     let iter = ck.ex(e);
     // A shared whole view of a place (`v.as_slice()`, `s.as_bytes()`) is a
     // slice of copy elements read by index.
-    let view = shared_view_base(in ck, e);
-    if view != NONE32 {
+    if let Option::Some(view) = shared_view_base(in ck, e) {
         let ty = ex_type(in ck, e);
         if @vesper/check-core-typing::opfacts::place_root(in ck, view) == NONE32 || ty == NONE32 {
             return false;
@@ -541,8 +546,7 @@ pub fn seq_place_iter(in ck: Ck, e: u32) -> bool {
         return false;
     }
     // A view lends its receiver unless that is itself a (shared) slice.
-    let view = shared_view_base(in ck, e);
-    if view != NONE32 {
+    if let Option::Some(view) = shared_view_base(in ck, e) {
         let receiver = ex_type(in ck, view);
         if receiver == NONE32 {
             return false;
@@ -570,8 +574,7 @@ pub fn seq_place_iter(in ck: Ck, e: u32) -> bool {
 // The place a `for` iterates: the receiver of a whole view or the base of an
 // interval view (`Place`'s `view_base`), else `e`.
 pub fn iterated_place(in ck: Ck, e: u32) -> u32 {
-    let view = shared_view_base(in ck, e);
-    if view != NONE32 {
+    if let Option::Some(view) = shared_view_base(in ck, e) {
         return view;
     }
     let iter = ck.ex(e);
@@ -704,10 +707,10 @@ pub fn lent_iter(in ck: Ck, e: u32, pat: u32) -> bool {
     // A shared whole view of a place (`env.generics.as_slice()`) lends from
     // a slice, as does a slice binding.
     let view = shared_view_base(in ck, e);
-    if iter.kind != E_NAME && iter.kind != E_FIELD && view == NONE32 {
+    if iter.kind != E_NAME && iter.kind != E_FIELD && view.is_none() {
         return false;
     }
-    let place = if view != NONE32 { view } else { e };
+    let place = view.unwrap_or(e);
     if @vesper/check-core-typing::opfacts::place_root(in ck, place) == NONE32 {
         return false;
     }
@@ -716,8 +719,8 @@ pub fn lent_iter(in ck: Ck, e: u32, pat: u32) -> bool {
         return false;
     }
     let node = ck.ctx.types.node(ty);
-    let sequence = node.name == ck.ctx.world.k.chunk_seq && view == NONE32;
-    let slice = node.name == ck.ctx.world.k.slice && (iter.kind == E_NAME || view != NONE32);
+    let sequence = node.name == ck.ctx.world.k.chunk_seq && view.is_none();
+    let slice = node.name == ck.ctx.world.k.slice && (iter.kind == E_NAME || view.is_some());
     if node.kind != TyKind::Named || !(sequence || slice) || node.n != 1 {
         return false;
     }
@@ -2716,8 +2719,8 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                     find(in st, root)
                 };
                 if at != NONE64 {
-                    let held_ty = field_path(inout ck, bound_at(in st, at).ty, in path);
-                    if held_ty != NONE32 {
+                    let held = field_path(inout ck, bound_at(in st, at).ty, in path);
+                    if let Option::Some(held_ty) = held {
                         receiver_ty = held_ty;
                     }
                 }
@@ -2869,7 +2872,14 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
         st.ok = false;
         return;
     }
-    for i in 0..widen_u64(ex.n) {
+    // The region capability `TiledSeq::with_region` takes first is not a
+    // value: it has no type and nothing moves it.
+    let capability: u64 = if callee.kind == E_NAME && name_is(in ck, callee.x, TILED_WITH_REGION) {
+        1
+    } else {
+        0
+    };
+    for i in capability..widen_u64(ex.n) {
         let arg = match ck.args.try_get(widen_u64(ex.a) +% i) {
             Option::Some(a) => a,
             Option::None => {
@@ -3434,7 +3444,7 @@ fn copy_value(in ck: Ck, ty: u32, at: u64) -> bool {
 fn guard_constructor_read(in ck: Ck, e: u32, call: Ex, callee: Ex) -> bool {
     if call.y != 0
         || callee.kind != E_NAME
-        || ctor_of(in ck, callee.y, callee.z) == NONE64
+        || ctor_of(in ck, callee.y, callee.z).is_none()
         || !copy_value(in ck, ex_type(in ck, e), call.start)
     {
         return false;

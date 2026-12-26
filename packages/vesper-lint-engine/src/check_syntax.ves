@@ -1,0 +1,194 @@
+// What the named checks read from an expression's tokens and literals.
+use @vesper/ast::{
+    Ast,
+    EX_BINARY,
+    EX_FIELD,
+    EX_LITERAL,
+    EX_NAME,
+    EX_UNARY,
+    ExprNode,
+    LIT_BOOL,
+    LIT_INT,
+    LIT_WIDE_INT,
+    Lit,
+    expr_at,
+    lit_at,
+    none,
+    ArgNode,
+    list_at,
+};
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::k_r_paren;
+use @vesper/front::lex::token_end;
+
+use @vesper-std/arena::idx_from_raw;
+
+use self::idioms::{exact_integer, same_place_ast, token_at, token_kind, tokens_start, trivia};
+
+const NEGATE: Str = "-";
+// The largest magnitude `constant_of` returns. A range built from it has room
+// for one more on either side.
+const MAX_CONSTANT: u64 = 1152921504606846976;
+const MAX_TREE_DEPTH: u64 = 32;
+
+/// Whether the source writes `op` between two operands. A desugared node, such
+/// as the arithmetic of a compound assignment, does not.
+pub fn written_operator(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    left: ExprNode,
+    right: ExprNode,
+    in op: Str,
+) -> bool {
+    let mut at = token_at(in tokens, widen_u64(left.end));
+    while tokens_start(in tokens, at) < widen_u64(right.start)
+        && (trivia(token_kind(in tokens, at)) || token_kind(in tokens, at) == k_r_paren())
+    {
+        at = at +% 1;
+    }
+    let begin = tokens_start(in tokens, at);
+    let end = token_end(in tokens, at);
+    let wanted = op.as_bytes();
+    if end > bytes.len() || end -% begin != wanted.len() {
+        return false;
+    }
+    for i in 0..wanted.len() {
+        if bytes.try_get(begin +% i) != wanted.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn literal_magnitude_is(in ast: Ast, id: u32, value: u64) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_LITERAL {
+        return false;
+    }
+    let lit = lit_at(in ast, e.a);
+    (lit.kind == LIT_INT || lit.kind == LIT_WIDE_INT) && lit.hi == 0 && lit.bits == value
+}
+
+/// Whether the expression is the literal 1 or -1.
+pub fn unit_literal(in ast: Ast, id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    if e.kind == EX_UNARY {
+        let op = lint_name_bytes(in ast, e.a);
+        return op.as_slice().eq(in NEGATE.as_bytes()) && literal_magnitude_is(in ast, e.b, 1);
+    }
+    literal_magnitude_is(in ast, id, 1)
+}
+
+// The value of an integer literal or a negated one, when its magnitude is small
+// enough to compare as an `i64`.
+pub fn constant_of(in ast: Ast, id: u32) -> Option[i64] {
+    let e = expr_at(in ast, id);
+    let mut literal = e;
+    let mut negated = false;
+    if e.kind == EX_UNARY {
+        let op = lint_name_bytes(in ast, e.a);
+        if !op.as_slice().eq(in NEGATE.as_bytes()) {
+            return Option::None;
+        }
+        literal = expr_at(in ast, e.b);
+        negated = true;
+    }
+    if literal.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let value = literal_value(lit_at(in ast, literal.a))?;
+    Option::Some(if negated { 0 -% value } else { value })
+}
+
+/// The value of an integer literal of small enough magnitude.
+pub fn literal_value(lit: Lit) -> Option[i64] {
+    if (lit.kind != LIT_INT && lit.kind != LIT_WIDE_INT) || lit.hi != 0 || lit.bits > MAX_CONSTANT {
+        return Option::None;
+    }
+    let magnitude = lit.bits as% i64;
+    Option::Some(if lit.neg { 0 -% magnitude } else { magnitude })
+}
+
+fn integer_type(in ast: Ast, in world: LintWorld, id: u32) -> Option[u32] {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_NAME && e.kind != EX_FIELD {
+        return Option::None;
+    }
+    let ty = world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end));
+    if ty == none() || !exact_integer(in world.l, ty) {
+        return Option::None;
+    }
+    Option::Some(ty)
+}
+
+/// Whether the expression is a name or field path of an integer type.
+pub fn integer_place(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    integer_type(in ast, in world, id) != Option::None
+}
+
+/// Whether the expression is a name or field path of an unsigned type.
+pub fn unsigned_place(in ast: Ast, in world: LintWorld, id: u32) -> bool {
+    match integer_type(in ast, in world, id) {
+        Option::Some(ty) => {
+            let name = world.l.ctx.types.node(ty).name;
+            let known = world.l.ctx.world.k;
+            name == known.u8_ || name == known.u16_ || name == known.u32_ || name == known.u64_
+        },
+        Option::None => false,
+    }
+}
+
+fn same_literal(in ast: Ast, a: ExprNode, b: ExprNode) -> bool {
+    let left = lit_at(in ast, a.a);
+    let right = lit_at(in ast, b.a);
+    (left.kind == LIT_INT || left.kind == LIT_WIDE_INT || left.kind == LIT_BOOL)
+        && left.kind == right.kind
+        && left.neg == right.neg
+        && left.bits == right.bits
+        && left.hi == right.hi
+}
+
+/// Whether two expressions are written alike from names, fields, integer and
+/// boolean literals and operators, so they have one value where neither runs a
+/// call.
+pub fn same_pure_tree(in ast: Ast, x: u32, y: u32) -> bool {
+    same_tree(in ast, x, y, 0)
+}
+
+fn same_tree(in ast: Ast, x: u32, y: u32, depth: u64) -> bool {
+    if depth >= MAX_TREE_DEPTH || x == none() || y == none() {
+        return false;
+    }
+    let a = expr_at(in ast, x);
+    let b = expr_at(in ast, y);
+    if a.kind != b.kind {
+        return false;
+    }
+    if a.kind == EX_LITERAL {
+        return same_literal(in ast, a, b);
+    }
+    if a.kind == EX_NAME || a.kind == EX_FIELD {
+        return same_place_ast(in ast, x, y);
+    }
+    if a.a != b.a {
+        return false;
+    }
+    let deeper = depth +% 1;
+    if a.kind == EX_UNARY {
+        same_tree(in ast, a.b, b.b, deeper)
+    } else if a.kind == EX_BINARY {
+        same_tree(in ast, a.b, b.b, deeper) && same_tree(in ast, a.c, b.c, deeper)
+    } else {
+        false
+    }
+}
+
+/// The expression passed as a call's argument `i`, or `none()`.
+pub fn call_argument(in ast: Ast, call: ExprNode, i: u64) -> u32 {
+    ast.args.get_or(
+        idx_from_raw[ArgNode](list_at(in ast, call.c, i)),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
+    )
+        .expr
+}

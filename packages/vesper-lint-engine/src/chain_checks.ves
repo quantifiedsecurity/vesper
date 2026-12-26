@@ -1,0 +1,132 @@
+// The checks of L0601 that read code in order: an `else if` chain and two
+// statements in a row.
+use @vesper/ast::{
+    Ast,
+    EX_BLOCK,
+    EX_IF,
+    ExprNode,
+    StmtNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    stmt_at,
+};
+use @vesper/ast::generators::STMT_EXPR;
+use @vesper/front::Tokens;
+use @vesper/front::kinds::k_if;
+use @vesper/lint::checks::{CheckedRule, TautologyCheck, check_id};
+
+use self::check_syntax::{same_pure_tree, written_operator};
+use self::idioms::{EX_ASSIGN, IdiomFinding, add_finding, same_place_ast, token_at, token_kind};
+
+pub fn chain_checks(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind == EX_IF {
+        repeated_condition(in ast, in tokens, e, fi, inout r#out);
+    } else if e.kind == EX_BLOCK {
+        crossed_assignments(in ast, in tokens, in bytes, e, fi, inout r#out);
+    }
+}
+
+// Lowered loops and guards are `if` nodes that no `if` token starts.
+fn written_if(in tokens: Tokens, e: ExprNode) -> bool {
+    e.kind == EX_IF && token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) == k_if()
+}
+
+// Each pair of conditions in a chain is compared once, from its earlier `if`.
+fn repeated_condition(
+    in ast: Ast,
+    in tokens: Tokens,
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if !written_if(in tokens, e) {
+        return;
+    }
+    let mut next = e.c;
+    while next != none() {
+        let later = expr_at(in ast, next);
+        if !written_if(in tokens, later) {
+            return;
+        }
+        if same_pure_tree(in ast, e.a, later.a) {
+            let condition = expr_at(in ast, later.a);
+            report(inout r#out, TautologyCheck::IfsSameCond, fi, condition);
+        }
+        next = later.c;
+    }
+}
+
+// The assignment a statement makes, if it is nothing else.
+fn assignment(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], id: u32) -> Option[ExprNode] {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_ASSIGN
+        || !written_operator(
+            in tokens,
+            in bytes,
+            expr_at(in ast, e.b),
+            expr_at(in ast, e.c),
+            in "=",
+        )
+    {
+        return Option::None;
+    }
+    Option::Some(e)
+}
+
+fn statement_value(in ast: Ast, statements: u32, i: u64) -> u32 {
+    let stmt: StmtNode = stmt_at(in ast, list_at(in ast, statements, i));
+    if stmt.kind == STMT_EXPR {
+        stmt.value
+    } else {
+        none()
+    }
+}
+
+// `a = b; b = a;`
+fn crossed_assignments(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    block: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let count = list_len(in ast, block.a);
+    for i in 0..count {
+        let first_id = statement_value(in ast, block.a, i);
+        let second_id = if i +% 1 < count {
+            statement_value(in ast, block.a, i +% 1)
+        } else {
+            block.b
+        };
+        if first_id == none() || second_id == none() {
+            continue;
+        }
+        let pair = (
+            assignment(in ast, in tokens, in bytes, first_id),
+            assignment(in ast, in tokens, in bytes, second_id),
+        );
+        if let (Option::Some(first), Option::Some(second)) = pair {
+            if same_place_ast(in ast, first.b, second.c)
+                && same_place_ast(in ast, first.c, second.b)
+                && !same_place_ast(in ast, first.b, first.c)
+            {
+                report(inout r#out, TautologyCheck::AlmostSwapped, fi, second);
+            }
+        }
+    }
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, e: ExprNode) {
+    let code = check_id(CheckedRule::Tautology, slot);
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}

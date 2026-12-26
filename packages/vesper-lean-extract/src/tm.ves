@@ -9,6 +9,9 @@
 use self::build::{
     B,
     B_EXPLICIT,
+    OP_AND,
+    OP_LE,
+    OP_LT,
     P_BIND,
     P_CTOR,
     P_NAT,
@@ -25,6 +28,7 @@ use self::build::{
     T_ARROW,
     T_ASCRIBE,
     T_BINARY,
+    T_BOOL,
     T_DO,
     T_ELIMINATE,
     T_FUN,
@@ -688,4 +692,51 @@ pub fn arrows(inout builder: B, in args: ChunkSeq[T], result: T) -> T {
     }
     builder.put(result);
     builder.since(mark)
+}
+
+// ----- range patterns --------------------------------------------------------------
+
+// Lean has no range pattern. A match arm with one is selected by a Boolean
+// beside the scrutinee: the arm's pattern with a fresh name at each range,
+// and every name inside its bounds.
+
+// The name a test binds at the range pattern `pattern`.
+pub copy struct RangeBind {
+    name: u32,
+    pattern: u64,
+}
+
+// `lo ≤ value ∧ value ≤ hi`, or `<` above when the range excludes `hi`.
+pub fn within(inout builder: B, value: T, lo: T, hi: T, inclusive: bool) -> T {
+    let above = binary(inout builder, OP_LE, lo, value);
+    let below = binary(inout builder, if inclusive { OP_LE } else { OP_LT }, value, hi);
+    binary(inout builder, OP_AND, above, below)
+}
+
+// `(match Option.some scrutinee with | Option.some pattern => decide bounds
+// | _ => false)`. Matching an `Option` keeps the last arm from being
+// redundant, which Lean rejects, when `pattern` matches every value.
+pub fn range_test(inout builder: B, scrutinee: T, pattern: T, in bounds: ChunkSeq[T]) -> T {
+    let mut prop = t_at(in bounds.as_slice(), 0);
+    for i in 1..bounds.len() {
+        let next = t_at(in bounds.as_slice(), i);
+        prop = binary(inout builder, OP_AND, prop, next);
+    }
+    let holds = gapp1(inout builder, in "Decidable", in "decide", prop);
+    let some = rooted2(inout builder, in "Option", in "some");
+    let mut matched = empty();
+    matched.push(pattern);
+    let some_pattern = p_ctor(inout builder, some, in matched);
+    let yes = arm(inout builder, some_pattern, holds);
+    let other = p_wild(inout builder);
+    let mark = builder.at();
+    builder.w(T_BOOL);
+    builder.w(0);
+    let never = builder.since(mark);
+    let no = arm(inout builder, other, never);
+    let mut arms = empty();
+    arms.push(yes);
+    arms.push(no);
+    let wrapped = gapp1(inout builder, in "Option", in "some", scrutinee);
+    match_term(inout builder, wrapped, in arms)
 }

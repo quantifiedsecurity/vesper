@@ -753,6 +753,17 @@ fn aligned_frame_size(used: u64) -> u64 {
     (align_up(used +% RETURN_ADDRESS_BYTES, STACK_ALIGNMENT) -% RETURN_ADDRESS_BYTES)
 }
 
+// The alignment of a stack slot of `size` bytes declared with `declared`. A
+// slot that can hold a vector is aligned to one: a vector that straddles two
+// cache lines makes a loop that stores and reloads it several times slower.
+pub fn slot_alignment(size: u64, declared: u64) -> u64 {
+    if size >= VECTOR_SLOT_BYTES && declared < VECTOR_SLOT_BYTES {
+        VECTOR_SLOT_BYTES
+    } else {
+        declared
+    }
+}
+
 fn frame_layout(in words: Slice[u64], count: u64, limit: u64) -> Option[FrameLayout] {
     let mut slots = ChunkSeq::new[FrameSlot]();
     let mut used: u64 = 0;
@@ -761,15 +772,15 @@ fn frame_layout(in words: Slice[u64], count: u64, limit: u64) -> Option[FrameLay
         if record.op != STACK_SLOT {
             break;
         }
-        let alignment = record.right;
-        if alignment == 0
-            || alignment > STACK_ALIGNMENT
-            || (alignment & (alignment -% 1)) != 0
+        let declared = record.right;
+        if declared == 0
+            || declared > STACK_ALIGNMENT
+            || (declared & (declared -% 1)) != 0
             || record.left > limit
         {
             return Option::None;
         }
-        let offset = align_up(used, alignment);
+        let offset = align_up(used, slot_alignment(record.left, declared));
         used = offset +% record.left;
         if used > limit {
             return Option::None;
@@ -2670,10 +2681,11 @@ fn allocate(
         }
     }
     let mut callee_save_mask: u32 = 0;
-    // Vector instructions work in the scratch bank XMM13 through XMM15 (the
-    // Windows float scratch XMM4 and XMM5 only cover scalars), which Win64
-    // preserves: the prologue saves the ones in use.
-    if windows_abi && frame.vectors {
+    // Vector instructions and reloads of spilled floats work in the scratch bank
+    // XMM13 through XMM15 (the Windows float scratch XMM4 and XMM5 only cover
+    // temporaries inside one scalar instruction), which Win64 preserves: the
+    // prologue saves the ones in use.
+    if windows_abi && (frame.vectors || (spills && frame.floating)) {
         let scratch = register_bit(XMM_LEFT_SCRATCH)
             | register_bit(XMM_RIGHT_SCRATCH)
             | if frame.xmm_aux
@@ -2892,7 +2904,7 @@ fn allocate(
         // saved registers are restored.
         let register = if register == UNASSIGNED
             && spills
-            && !windows_abi
+            && (!windows_abi || floating)
             && result_live
             && !has_no_result(record.op)
             && !call
@@ -2942,7 +2954,7 @@ fn allocate(
             // Retained loads can write a nonvolatile register even if their result is dead.
             callee_save_mask = callee_save_mask | (callee_saved & bit);
             Location::Register(register)
-        } else if !spills || (windows_abi && floating) {
+        } else if !spills {
             return Option::None;
         } else if !result_live {
             // A retained load can finish in a scratch register.

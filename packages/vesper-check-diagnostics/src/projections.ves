@@ -27,6 +27,13 @@ use @vesper/check-core-typing::exprs::{
     field_path,
     fn_index,
 };
+use @vesper/check-core-typing::tiled::{
+    call_column,
+    column_type,
+    is_tiled_seq,
+    tiled_metadata,
+    tiled_record,
+};
 use @vesper/check-data::id_slots::{IdSlots, empty_ids, id_at, set_id};
 use @vesper/check-data::types::{TyMode, TyPass};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at};
@@ -638,6 +645,46 @@ fn forwarded_within(in proj: Projections, pi: u64, in base: ChunkSeq[u32], selec
     true
 }
 
+// Whether `path` names one column of the tiled sequence type `ty`.
+fn column_path(in ck: Ck, ty: u32, in path: ChunkSeq[u32]) -> bool {
+    if path.len() != 1 || ty == NONE32 || !is_tiled_seq(in ck, ty) {
+        return false;
+    }
+    let record = tiled_record(in ck, ck.ctx.types.arg(ty, 0));
+    record != NONE32 && column_type(in ck, record, u32_at(in path, 0)) != NONE32
+}
+
+// Whether the method call on the name `id` (the method as `selector`) stays
+// within the projected parameter's columns: the length may be read through any
+// projection, a column operation needs its column declared, and every other
+// operation reads or writes whole rows.
+fn column_use_within(inout ck: Ck, in proj: Projections, pi: u64, id: u32, selector: u64) -> bool {
+    let method = wrapping_u32(selector -% METHOD_SELECTOR);
+    if tiled_metadata(in ck, method) {
+        return true;
+    }
+    for i in 0..ck.exs.len() {
+        if ck.ex_kind(wrapping_u32(i)) != E_CALL {
+            continue;
+        }
+        let call = ck.ex(wrapping_u32(i));
+        let callee = ck.ex(call.x);
+        if callee.kind != E_FIELD || callee.x != id {
+            continue;
+        }
+        let column = call_column(in ck, call, method);
+        if column == NONE32 {
+            return false;
+        }
+        let mut chain: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+        chain.push(column);
+        let covered = covers_use(in proj, pi, in chain);
+        return_vector[u32](inout ck.work.ids, sink chain);
+        return covered;
+    }
+    false
+}
+
 // Whether the projected parameter `p` of the checker (parameter `pi` of
 // `proj.params`) declares valid, disjoint paths and every use of it in the
 // source extends one of them.
@@ -672,8 +719,12 @@ pub fn projections_sound(
             mixed = true;
         }
         let path = declared_path(in proj, pi, k);
-        // E0300: the projection is a field path of the parameter's type.
-        if path.is_empty() || field_path(inout ck, param.ty, in path) == NONE32 {
+        // E0300: the projection is a field path of the parameter's type, or a
+        // column of the tiled sequence it is.
+        if path.is_empty()
+            || (field_path(inout ck, param.ty, in path).is_none()
+                && !column_path(in ck, param.ty, in path))
+        {
             return false;
         }
         // E0301: no two projections overlap.
@@ -710,6 +761,19 @@ pub fn projections_sound(
         if site != NONE64 && site != param.start {
             continue;
         }
+        // A tiled sequence's methods reach its columns, which no field path
+        // names.
+        let selector = selectors.try_get(widen_u64(id)).unwrap_or(NONE64);
+        if selector != NONE64
+            && selector >= METHOD_SELECTOR
+            && param.ty != NONE32
+            && is_tiled_seq(in ck, param.ty)
+        {
+            if !column_use_within(inout ck, in proj, pi, id, selector) {
+                outside.push(id);
+            }
+            continue;
+        }
         let mut chain: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
         let mut at = id;
         for guard in 0..ck.exs.len() {
@@ -743,7 +807,7 @@ pub fn projections_sound(
         let receiver_ty = if chain.is_empty() {
             param.ty
         } else {
-            field_path(inout ck, param.ty, in chain)
+            field_path(inout ck, param.ty, in chain).unwrap_or(NONE32)
         };
         if !within
             && !mixed
@@ -766,7 +830,7 @@ pub fn projections_sound(
             // finding here. Unknown fields can add a separate type error.
             if site != param.start
                 || chain.is_empty()
-                || field_path(inout ck, param.ty, in chain) == NONE32
+                || field_path(inout ck, param.ty, in chain).is_none()
             {
                 return false;
             }

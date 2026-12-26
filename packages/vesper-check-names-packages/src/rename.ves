@@ -68,7 +68,7 @@ use @vesper/ast::{
 };
 use @vesper/ast::contracts::QUOTIENT_ATTRIBUTES;
 use @vesper/ast::lower::{fold_constant_body, fold_constant_value, type_leaves};
-use @vesper/check-data::names::{ARRAY_LENGTH_MARKER, GENERATOR_STREAM_PACKAGE};
+use @vesper/check-data::names::{ARRAY_LENGTH_MARKER, CORE_TRAIT_PREFIX, GENERATOR_STREAM_PACKAGE};
 use self::state::{
     St,
     CONST_FLAG_CONTAINS_PREFIX,
@@ -103,8 +103,10 @@ use self::state::{
 };
 use self::load::{adt_at, back, effect_decl_at, fn_at, tr};
 use self::resolve::{
+    UNDERSCORE,
     generator_trait,
     generator_trait_prelude,
+    is_core_name,
     name_of,
     qualified,
     qualified_sugar_identity,
@@ -395,6 +397,25 @@ fn resolve_at_definition(
     none()
 }
 
+// The built-in that a private spelling (`CORE_TRAIT_PREFIX`, underscores,
+// then the public name) means, or `none()`.
+fn core_alias(inout loader: St, name: u32) -> u32 {
+    if !sym_starts(in loader, name, in CORE_TRAIT_PREFIX) {
+        return none();
+    }
+    let len = sym_len(in loader, name);
+    let mut at = CORE_TRAIT_PREFIX.len();
+    while at < len && sym_byte(in loader, name, at) == UNDERSCORE {
+        at = at +% 1;
+    }
+    let public_name = sym_slice(inout loader, name, at, len);
+    if is_core_name(in loader, public_name) {
+        public_name
+    } else {
+        none()
+    }
+}
+
 // `Renamer::resolve`: a free name in namespace `ns`: an imported or own
 // item, else left for the checker (`none()`). A variant of an enum the
 // module does not see, or a root module item reached without an import,
@@ -411,6 +432,10 @@ fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
             }
         },
         Option::None => {},
+    }
+    let core = core_alias(inout loader, name);
+    if core != none() {
+        return core;
     }
     // Variants are values: a type such as `String` is never one, even when
     // some package's enum has a variant of that spelling.
@@ -1329,6 +1354,12 @@ fn fns(inout loader: St, inout ast: Ast, list: u32, outer: u32) {
 }
 
 pub fn trait_ref(inout loader: St, inout ast: Ast, tref_id: u32) {
+    renamed_trait_ref(inout loader, inout ast, tref_id, false);
+}
+
+// A derive request's trait is the built-in of that name, whatever the module
+// declares or imports.
+fn renamed_trait_ref(inout loader: St, inout ast: Ast, tref_id: u32, derived: bool) {
     if tref_id == ast_none() {
         return;
     }
@@ -1355,6 +1386,8 @@ pub fn trait_ref(inout loader: St, inout ast: Ast, tref_id: u32) {
     };
     let target = if synthetic {
         generator_trait(inout loader, name)
+    } else if derived && is_core_name(in loader, path) {
+        path
     } else {
         scoped_name(inout loader, path, node.start, node.end, kind_trait())
     };
@@ -1563,7 +1596,15 @@ pub fn item(inout loader: St, inout ast: Ast, kind: u8, node: u32) {
         loader.types.push(loader.self_ty_sym);
         generics(inout loader, in ast, conf.generics);
         rename_generic_defaults(inout loader, inout ast, conf.generics, conf.start, conf.end);
-        trait_ref(inout loader, inout ast, conf.trait_ref);
+        // A `@derive` request's trait reference starts where it does.
+        let derived = ast.trait_refs
+            .get_or(
+                idx_from_raw[TraitRefNode](conf.trait_ref),
+                TraitRefNode { package: ast_none(), name: ast_none(), args: 0, start: 0, end: 0 },
+            )
+            .start
+            == conf.start;
+        renamed_trait_ref(inout loader, inout ast, conf.trait_ref, derived);
         ty(inout loader, inout ast, conf.self_ty, conf.start, conf.end);
         for i in 0..list_len(in ast, conf.wheres) {
             let where_id = list_at(in ast, conf.wheres, i);

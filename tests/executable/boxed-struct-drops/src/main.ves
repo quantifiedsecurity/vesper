@@ -1,5 +1,7 @@
-// Structs that own boxes, dropped whole, moved away, partly matched and
-// dropped down one branch only. The exit status is the number of the first
+// Structs that own boxes, dropped whole, moved away, partly matched, dropped
+// down one branch only, refilled in their own box and lent to a call whose
+// later argument fails, and enums that own a box in one variant and a sequence
+// in another lent the same way. The exit status is the number of the first
 // check that does not hold, or 0.
 struct Block {
     rows: ChunkSeq[u64],
@@ -15,6 +17,28 @@ struct Pair {
     right: Box[Holder],
 }
 
+struct Owner {
+    refs: u64,
+    name: String,
+    rows: ChunkSeq[u64],
+    block: Box[Block],
+}
+
+struct Cells {
+    cells: ChunkSeq[Box[u64]],
+}
+
+// A sequence in one variant, a box in another and a string beside a box in a
+// third.
+enum Mixed {
+    Number(u64),
+    Rows(ChunkSeq[u64]),
+    Held(Box[u64]),
+    Labeled(String, Box[u64]),
+}
+
+const MIXED_VARIANTS: u64 = 4;
+
 const ROWS: u64 = 1000;
 const ROUNDS: u64 = 100;
 const REFS: u64 = 3;
@@ -23,6 +47,10 @@ const CHECK_MOVED: i32 = 2;
 const CHECK_MATCHED: i32 = 3;
 const CHECK_BRANCHED: i32 = 4;
 const CHECK_UNMATCHED: i32 = 5;
+const CHECK_REFILLED: i32 = 6;
+const CHECK_LENT: i32 = 7;
+// `fallible` fails on a multiple of this, so both paths are taken.
+const FAILS_EVERY: u64 = 3;
 
 fn block(n: u64) -> Box[Block] {
     let mut rows = ChunkSeq::new[u64]();
@@ -70,6 +98,115 @@ fn unmatched() -> u64 {
     ROWS
 }
 
+// The closure that fills the hole moves the sequence, the string and the box
+// out of this frame, so only the refilled box releases them.
+fn refill(sink cell: Box[Owner], by: u64) -> Box[Owner] {
+    let (owner, slot) = unbox(sink cell);
+    let Owner { refs, name, rows, block } = owner;
+    reuse_hole(
+        sink slot,
+        |sink d| {
+            let (at_refs, at_name, at_rows, at_block) = fill_ctor(sink d, Owner);
+            fill_leaf(sink at_refs, refs +% by);
+            fill_leaf(sink at_name, sink name);
+            fill_leaf(sink at_rows, sink rows);
+            fill_leaf(sink at_block, sink block);
+        },
+    )
+}
+
+fn refilled() -> u64 {
+    let mut name = String::new();
+    name.push_str(in "a");
+    let mut rows = ChunkSeq::new[u64]();
+    rows.push(ROWS);
+    let cell = Box::new(Owner { refs: REFS, name: name, rows: rows, block: block(ROWS) });
+    let Box(owner) = refill(sink cell, 1);
+    let Owner { refs, name, rows, block } = owner;
+    let Box(b) = block;
+    refs +% name.len() +% rows.len() +% b.rows.len()
+}
+
+fn fallible(x: u64) -> u64 eff [Fail[u64]] {
+    if x % FAILS_EVERY == 0 {
+        Fail::raise(x);
+    };
+    x
+}
+
+fn owner() -> Owner {
+    let mut name = String::new();
+    name.push_str(in "a");
+    let mut rows = ChunkSeq::new[u64]();
+    rows.push(ROWS);
+    Owner { refs: REFS, name: name, rows: rows, block: block(ROWS) }
+}
+
+fn cells() -> Cells {
+    let mut held = ChunkSeq::new[Box[u64]]();
+    held.push(Box::new(ROWS));
+    Cells { cells: held }
+}
+
+fn tupled() -> (Box[Block], ChunkSeq[u64]) {
+    let mut rows = ChunkSeq::new[u64]();
+    rows.push(ROWS);
+    (block(ROWS), rows)
+}
+
+fn mixed(n: u64) -> Mixed {
+    match n % MIXED_VARIANTS {
+        0 => Mixed::Number(n),
+        1 => {
+            let mut rows = ChunkSeq::new[u64]();
+            rows.push(n);
+            Mixed::Rows(rows)
+        },
+        2 => Mixed::Held(Box::new(n)),
+        _ => {
+            let mut name = String::new();
+            name.push_str(in "a");
+            Mixed::Labeled(name, Box::new(n))
+        },
+    }
+}
+
+// Every variant answers one more than `x`.
+fn weigh_mixed(in m: Mixed, x: u64) -> u64 {
+    match m {
+        Mixed::Number(_) => x +% 1,
+        Mixed::Rows(rows) => rows.len() +% x,
+        Mixed::Held(_) => x +% 1,
+        Mixed::Labeled(name, _) => name.len() +% x,
+    }
+}
+
+fn weigh_owner(in o: Owner, x: u64) -> u64 {
+    o.name.len() +% o.rows.len() +% x
+}
+
+fn weigh_cells(in c: Cells, x: u64) -> u64 {
+    c.cells.len() +% x
+}
+
+fn weigh_tuple(in t: (Box[Block], ChunkSeq[u64]), x: u64) -> u64 {
+    x +% 1
+}
+
+// Each temporary is released once, whether the call that borrows it runs or
+// the argument after it fails first.
+fn lent(x: u64) -> u64 {
+    handle Fail[u64] in {
+        weigh_owner(in owner(), fallible(x))
+            +% weigh_cells(in cells(), fallible(x))
+            +% weigh_tuple(in tupled(), fallible(x))
+            +% weigh_mixed(in mixed(x), fallible(x))
+    } with {
+        return v => v,
+        raise(e, _) => e,
+    }
+}
+
 fn main() -> i32 {
     for i in 0..ROUNDS {
         if dropped() != ROWS {
@@ -86,6 +223,14 @@ fn main() -> i32 {
         }
         if unmatched() != ROWS {
             return CHECK_UNMATCHED;
+        }
+        if refilled() != REFS +% ROWS +% 3 {
+            return CHECK_REFILLED;
+        }
+        // `weigh_owner` adds 2 and each of the other three calls 1.
+        let want = if i % FAILS_EVERY == 0 { i } else { i *% 4 +% 5 };
+        if lent(i) != want {
+            return CHECK_LENT;
         }
     }
     0

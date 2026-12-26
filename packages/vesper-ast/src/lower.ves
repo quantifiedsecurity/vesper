@@ -33,7 +33,7 @@ use @vesper/check-data::names::{
     RECEIVER_MARKER_PREFIX,
     STRUCT_BASE,
 };
-use @vesper/check-data::types::TyPass;
+use @vesper/check-data::types::{FAIL_NAME, TyPass};
 use @vesper/check-data::util::{
     WorkVectors,
     return_vector,
@@ -7761,6 +7761,9 @@ fn clause(inout l.{ast.clauses}: L, name: u32, pats: u32, body: u32) -> u32 {
     c.raw()
 }
 
+// The operation of the built-in `Fail` effect.
+const FAIL_RAISE: Str = "raise";
+
 copy struct HandlerHead {
     start: u64,
     effect: u32,
@@ -7862,6 +7865,11 @@ fn handler_op(inout l: L, in heads: Slice[HandlerHead]) -> u32 {
     if index == heads.len() {
         index = 0;
     }
+    selected_operation(inout l, index, operation)
+}
+
+// The clause name of `operation` qualified with the head at `index`.
+fn selected_operation(inout l.{ast.names, buf}: L, index: u64, operation: u32) -> u32 {
     l.buf.clear();
     l.buf.push_str(in HANDLER_SELECTION);
     push_decimal(inout l.buf, index);
@@ -7912,9 +7920,13 @@ fn handle_expr(inout l: L) -> u32 {
         }
         let op = handler_op(inout l, in heads.as_slice());
         expect(inout l, k_l_paren());
-        let ps = pattern_list(inout l, k_r_paren());
+        let mut ps = pattern_list(inout l, k_r_paren());
+        let close = cur_start(in l);
         expect(inout l, k_r_paren());
         expect(inout l, k_fat_arrow());
+        if list_len(in l.ast, ps) == 1 && is_fail_raise(inout l, op, in heads.as_slice()) {
+            ps = with_dropped_continuation(inout l, list_at(in l.ast, ps, 0), close);
+        }
         let outer2 = vals_mark(in l);
         for i in 0..list_len(in l.ast, ps) {
             let q = list_at(in l.ast, ps, i);
@@ -7973,6 +7985,33 @@ fn handle_expr(inout l: L) -> u32 {
         body,
         clauses,
     )
+}
+
+// Whether the clause name `op`, bare or selecting one of `heads`, is the
+// `raise` of a `Fail` head without state.
+fn is_fail_raise(inout l.{ast.names, buf}: L, op: u32, in heads: Slice[HandlerHead]) -> bool {
+    let fail = l.ast.names.intern(in FAIL_NAME).id();
+    let raise = l.ast.names.intern(in FAIL_RAISE).id();
+    for i in 0..heads.len() {
+        if let Option::Some(head) = heads.try_get(i) {
+            if head.name == fail && head.state_pat == none() {
+                if op == raise || op == selected_operation(inout l, i, raise) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// The clause patterns of `raise(err)`, which leaves out the continuation:
+// those of `raise(err, _)`, with the `_` at the closing parenthesis.
+fn with_dropped_continuation(inout l: L, error: u32, close: u64) -> u32 {
+    let dropped = mkp(inout l, PAT_WILD, close, inc(close), none(), none(), none());
+    let pats = mark(in l);
+    push(inout l, error);
+    push(inout l, dropped);
+    list_from(inout l, pats)
 }
 
 fn identity_return(inout l: L, binder: u32, body: u32, stateful: bool, name: u32) -> u32 {

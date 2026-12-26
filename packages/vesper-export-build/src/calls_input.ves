@@ -45,7 +45,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::{Bounds, SpanRow, find_span, mode_of, set_by_symbol};
 use @vesper/place-ir::{Program, put_names, put_program_section_by_name, put_types, replay_program};
-use @vesper/place-ir-lower::ast::{Ast, Ex};
+use @vesper/place-ir-lower::ast::{Ast, Ex, inout_loop_step};
 use @vesper/place-ir::codes::{Op, PoolKind};
 use @vesper/stage2::{
     Lowered,
@@ -765,11 +765,16 @@ fn calls_input_of(
     };
     // The target an object's `.vasm` files and package objects are read for. A
     // library build names it in `vsys_triple` only.
-    let plan_triple = if library { vsys_triple } else { triple };
+    let mut plan_triple = ChunkSeq::new[u8]();
+    if library {
+        plan_triple.extend(in vsys_triple);
+    } else {
+        plan_triple.extend(in triple);
+    }
     // A function `extern` names is compiled with the entry or the library,
     // though no Vesper code need call it.
     let bindings = if object_walk {
-        bindings_of(in graph, in os, in plan_triple)
+        bindings_of(in graph, in os, in plan_triple.as_slice())
     } else {
         no_bindings()
     };
@@ -834,7 +839,12 @@ fn calls_input_of(
     match graph {
         Option::Some(g) => {
             if !input.libraries.is_empty() || (object_walk && graph_has_assembly(in g)) {
-                input.links = link_plan_for(in g, in os, in plan_triple, in input.libraries);
+                input.links = link_plan_for(
+                    in g,
+                    in os,
+                    in plan_triple.as_slice(),
+                    in input.libraries,
+                );
             }
         },
         Option::None => {},
@@ -2024,6 +2034,14 @@ fn element_view_sites(
             continue;
         }
         let sc = lw.low.ast.ex(e.a);
+        if sc.kind == X_CALL && inout_loop_step(in lw.low.ast, e) {
+            // Over a sequence or array, the step of a `for p in inout s`
+            // loop lends an element mutably (place-ir-lower
+            // `lower_element_loop`); a stream's step emits no `TryGet`, so
+            // the confirmation below drops it.
+            candidates.push(SpanRow { start: sc.s0, end: sc.s1, ty: MUTABLE_SCRUTINEE });
+            continue;
+        }
         if sc.kind != X_CALL || sc.n != 1 || sc.a >= ex_len {
             continue;
         }

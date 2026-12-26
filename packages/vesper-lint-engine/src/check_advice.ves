@@ -1,0 +1,1015 @@
+// Checks that advise a change of design: FBIP promotion (§15), refinements on
+// parameters (§5), generators and handler state (§7), effect grades and row
+// variables, cancellation and redaction (§14), named models (§10) and ghost
+// data (§13). None has a repair.
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    AdtNode,
+    Ast,
+    ClauseNode,
+    ConfNode,
+    EX_CALL,
+    EX_FIELD,
+    EX_NAME,
+    ExprNode,
+    FieldNode,
+    FnNode,
+    ImplNode,
+    ItemNode,
+    VariantNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    pat_at,
+    type_at,
+};
+use @vesper/check-lower-input::{LintWorld, lint_fn_node, lint_name_bytes};
+use @vesper/check-lower-input::lint_input::lint_checked_parameter_type;
+use @vesper/front::Tokens;
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::{
+    CancelCheck,
+    CheckedRule,
+    CollectCheck,
+    FipCheck,
+    FlowCheck,
+    GhostCheck,
+    HandlerCheck,
+    ModeCheck,
+    SecretCheck,
+    UnusedEffectCheck,
+    check_id,
+};
+use self::check_support::{
+    EX_ASSIGN,
+    EX_BLOCK,
+    EX_FOR,
+    EX_IF,
+    EX_LOOP,
+    EX_MATCH,
+    ITEM_ADT,
+    PAIR_SECOND,
+    PAIR_WORDS,
+    PAT_BIND,
+    STMT_EXPR,
+    STMT_LET,
+    advise,
+    argument,
+    contains,
+    int_bits,
+    is_signed,
+    mentions,
+    parameter,
+    previous_token,
+    put,
+    significant,
+    squeeze,
+    squeeze_expr,
+    statement,
+    token_is,
+    type_head,
+    type_of,
+    uses,
+};
+use self::idioms::{IdiomFinding, expression_walk, token_at, tokens_start};
+
+const ALLOC: Str = "Alloc";
+const GRADED_ALLOC: Str = "Alloc@<=";
+const ITEM_IMPL: u8 = 4;
+const ITEM_CONFORMANCE: u8 = 6;
+const TYPE_NAMED: u8 = 1;
+const WIDEST_REFINABLE: u64 = 64;
+
+// The significant text of a function before its body.
+fn header(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], f: FnNode) -> ChunkSeq[u8] {
+    let body = expr_at(in ast, f.body);
+    squeeze(in tokens, in bytes, widen_u64(f.start), widen_u64(body.start))
+}
+
+fn is_private(in ast: Ast, name: u32) -> bool {
+    for i in 0..ast.m_public.len() {
+        if ast.m_public.try_get(i) == Option::Some(name) {
+            return false;
+        }
+    }
+    true
+}
+
+fn item_at(in ast: Ast, i: u64) -> ItemNode {
+    ast.items.get_or(
+        idx_from_raw[ItemNode](ast.m_items.try_get(i).unwrap_or(none())),
+        ItemNode { kind: 0, node: none() },
+    )
+}
+
+// The declaration of the enum or struct named `name`.
+fn adt_named(in ast: Ast, in name: Slice[u8]) -> Option[AdtNode] {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_ADT {
+            continue;
+        }
+        if let Option::Some(adt) = ast.adts.get(idx_from_raw[AdtNode](item.node)) {
+            let spelled = lint_name_bytes(in ast, adt.name);
+            if spelled.as_slice().eq(in name) {
+                return Option::Some(adt);
+            }
+        }
+    }
+    Option::None
+}
+
+// The text of a callee, such as `List::Cons` or `Cancel::check`.
+fn callee_text(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    call: ExprNode,
+) -> ChunkSeq[u8] {
+    squeeze_expr(in tokens, in bytes, expr_at(in ast, call.a))
+}
+
+fn text_starts(in text: Slice[u8], in prefix: Slice[u8]) -> bool {
+    text.len() >= prefix.len() && text[0..prefix.len()].eq(in prefix)
+}
+
+fn text_eq(in text: ChunkSeq[u8], in expected: Str) -> bool {
+    text.as_slice().eq(in expected.as_bytes())
+}
+
+// A `sink` parameter of an enum type whose every rebuilt variant reuses a box
+// the match took apart can be checked `@fip`; a builder that recurses inside
+// `Box::new` can fill a destination hole.
+pub fn fbip(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let function = lint_name_bytes(in ast, f.name);
+    let body = expr_at(in ast, f.body);
+    let start = widen_u64(f.start);
+    let mut boxes: u64 = 0;
+    let mut patterns: u64 = 0;
+    let mut foreign = false;
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_CALL {
+            let callee = callee_text(in ast, in tokens, in bytes, e);
+            if text_eq(in callee, in "Box::new") {
+                boxes = boxes +% 1;
+                if list_len(in ast, e.c) == 1 {
+                    let inner = expr_at(in ast, argument(in ast, e, 0).expr);
+                    if inner.kind == EX_CALL {
+                        let made = callee_text(in ast, in tokens, in bytes, inner);
+                        if made.as_slice().eq(in function.as_slice()) {
+                            let at = widen_u64(e.start);
+                            advise(
+                                inout found,
+                                check_id(CheckedRule::Fip, FipCheck::RecursiveBoxBuilder),
+                                fi,
+                                at,
+                                widen_u64(e.end),
+                            );
+                        }
+                    }
+                }
+            } else if !contains(in callee.as_slice(), in "::".as_bytes())
+                && !callee.as_slice().eq(in function.as_slice())
+            {
+                foreign = true;
+            }
+        } else if e.kind == EX_MATCH {
+            for i in 0..list_len(in ast, e.b) / PAIR_WORDS {
+                let p = pat_at(in ast, list_at(in ast, e.b, i *% PAIR_WORDS));
+                let shown = squeeze(in tokens, in bytes, widen_u64(p.start), widen_u64(p.end));
+                if contains(in shown.as_slice(), in "Box(".as_bytes()) {
+                    patterns = patterns +% 1;
+                }
+            }
+        }
+    }
+    if f.fip || foreign || patterns == 0 || boxes > patterns {
+        return;
+    }
+    for i in 0..list_len(in ast, f.params) {
+        let p = parameter(in ast, f, i);
+        let keyword = token_at(in tokens, widen_u64(p.start));
+        if !token_is(in tokens, in bytes, keyword, in "sink") {
+            continue;
+        }
+        let ty = lint_checked_parameter_type(in world, in function.as_slice(), i);
+        let head = type_head(in world, ty);
+        if head == 0 {
+            continue;
+        }
+        let shown = header(in ast, in tokens, in bytes, f);
+        for item in 0..ast.m_items.len() {
+            let declared = item_at(in ast, item);
+            if declared.kind != ITEM_ADT {
+                continue;
+            }
+            if let Option::Some(adt) = ast.adts.get(idx_from_raw[AdtNode](declared.node)) {
+                let name = lint_name_bytes(in ast, adt.name);
+                let mut result = ChunkSeq::new[u8]();
+                put(inout result, in "->");
+                result.extend(in name.as_slice());
+                if adt.is_enum
+                    && world.l.ctx.names.spells(head, in name.as_slice())
+                    && contains(in shown.as_slice(), in result.as_slice())
+                {
+                    advise(
+                        inout found,
+                        check_id(CheckedRule::Fip, FipCheck::UnmarkedFip),
+                        fi,
+                        start,
+                        widen_u64(body.start),
+                    );
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// Whether a block's one job is to fail.
+fn diverges(in tokens: Tokens, in bytes: Slice[u8], e: ExprNode) -> bool {
+    let shown = squeeze_expr(in tokens, in bytes, e);
+    contains(in shown.as_slice(), in "raise(".as_bytes())
+        || contains(in shown.as_slice(), in "panic(".as_bytes())
+}
+
+// `if pct > 100 { raise(..) }` on an unrefined scalar parameter.
+pub fn entry_guards(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let body = expr_at(in ast, f.body);
+    if body.kind != EX_BLOCK {
+        return;
+    }
+    let function = lint_name_bytes(in ast, f.name);
+    for s in 0..list_len(in ast, body.a) {
+        let held = statement(in ast, body, s);
+        if held.kind != STMT_EXPR {
+            return;
+        }
+        let test = expr_at(in ast, held.value);
+        if test.kind != EX_IF
+            || test.c != none()
+            || !diverges(in tokens, in bytes, expr_at(in ast, test.b))
+        {
+            return;
+        }
+        let condition = expr_at(in ast, test.a);
+        let shown = squeeze_expr(in tokens, in bytes, condition);
+        if contains(in shown.as_slice(), in "(".as_bytes())
+            || contains(in shown.as_slice(), in ".".as_bytes())
+        {
+            return;
+        }
+        for i in 0..list_len(in ast, f.params) {
+            let p = parameter(in ast, f, i);
+            let ty = lint_checked_parameter_type(in world, in function.as_slice(), i);
+            let bits = int_bits(in world, ty);
+            let declared = squeeze(in tokens, in bytes, widen_u64(p.start), widen_u64(p.end));
+            if bits == 0
+                || bits > WIDEST_REFINABLE
+                || is_signed(in world, ty)
+                || contains(in declared.as_slice(), in "is".as_bytes())
+            {
+                continue;
+            }
+            // The condition compares this parameter with constants only.
+            let name = lint_name_bytes(in ast, p.name);
+            let start = widen_u64(condition.start);
+            let end = widen_u64(condition.end);
+            if mentions(in tokens, in bytes, start, end, in name.as_slice()) == 0 {
+                continue;
+            }
+            let mut others = false;
+            let mut walk = expression_walk(in ast, false);
+            walk.start(test.a);
+            while let Option::Some(id) = walk.next(in ast) {
+                let e = expr_at(in ast, id);
+                if e.kind == EX_NAME
+                    && e.a != p.name
+                    && int_bits(in world, type_of(in world, e)) != 0
+                {
+                    others = true;
+                }
+            }
+            if !others {
+                let at = widen_u64(test.start);
+                advise(
+                    inout found,
+                    check_id(CheckedRule::UnusedEffect, UnusedEffectCheck::EntryGuardRefinement),
+                    fi,
+                    at,
+                    widen_u64(test.end),
+                );
+                break;
+            }
+        }
+    }
+}
+
+// A private function that returns a sequence it built by pushing, iterated
+// once by every caller.
+pub fn generator(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    if !is_private(in ast, f.name) {
+        return;
+    }
+    let shown = header(in ast, in tokens, in bytes, f);
+    if !contains(in shown.as_slice(), in "->ChunkSeq[".as_bytes()) {
+        return;
+    }
+    let body = expr_at(in ast, f.body);
+    if body.kind != EX_BLOCK || body.b == none() {
+        return;
+    }
+    let tail = expr_at(in ast, body.b);
+    if tail.kind != EX_NAME {
+        return;
+    }
+    let mut pushes: u64 = 0;
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind != EX_CALL {
+            continue;
+        }
+        let callee = expr_at(in ast, e.a);
+        if callee.kind == EX_FIELD {
+            let receiver = expr_at(in ast, callee.a);
+            let method = lint_name_bytes(in ast, callee.b);
+            if receiver.kind == EX_NAME
+                && receiver.a == tail.a
+                && method.as_slice().eq(in "push".as_bytes())
+            {
+                pushes = pushes +% 1;
+            }
+        }
+    }
+    if pushes == 0 || uses(in ast, f.body, tail.a) != pushes +% 1 {
+        return;
+    }
+    let mut calls: u64 = 0;
+    let mut loops: u64 = 0;
+    for i in 0..ast.exprs.len() {
+        let e = expr_at(in ast, wrapping_u32(i));
+        if e.kind == EX_CALL
+            && expr_at(in ast, e.a).kind == EX_NAME
+            && expr_at(in ast, e.a).a == f.name
+        {
+            calls = calls +% 1;
+        } else if e.kind == EX_FOR {
+            let source = expr_at(in ast, e.b);
+            if source.kind == EX_CALL
+                && expr_at(in ast, source.a).kind == EX_NAME
+                && expr_at(in ast, source.a).a == f.name
+            {
+                loops = loops +% 1;
+            }
+        }
+    }
+    let spelled = lint_name_bytes(in ast, f.name);
+    if calls == 0
+        || calls != loops
+        || mentions(in tokens, in bytes, 0, bytes.len(), in spelled.as_slice()) != calls +% 1
+    {
+        return;
+    }
+    let start = widen_u64(f.start);
+    advise(
+        inout found,
+        check_id(CheckedRule::Collect, CollectCheck::SinglePassSequence),
+        fi,
+        start,
+        widen_u64(body.start),
+    );
+}
+
+fn clause_at(in ast: Ast, id: u32) -> ClauseNode {
+    ast.clauses.get_or(
+        idx_from_raw[ClauseNode](id),
+        ClauseNode { name: none(), pats: none(), body: none() },
+    )
+}
+
+// The names the tree under `root` declares with `let mut`.
+fn mutable_locals(in ast: Ast, root: u32) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    let mut walk = expression_walk(in ast, true);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind != EX_BLOCK {
+            continue;
+        }
+        for i in 0..list_len(in ast, e.a) {
+            let s = statement(in ast, e, i);
+            if s.kind == STMT_LET && s.mutable && s.pat != none() {
+                let p = pat_at(in ast, s.pat);
+                if p.kind == PAT_BIND {
+                    names.push(p.a);
+                }
+            }
+        }
+    }
+    names
+}
+
+// A handler without state whose clause assigns a local of the function.
+pub fn handler_state(
+    in ast: Ast,
+    fi: u64,
+    f: FnNode,
+    e: ExprNode,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    if e.b != none() {
+        return;
+    }
+    let outer = mutable_locals(in ast, f.body);
+    for c in 0..list_len(in ast, e.e) {
+        let clause = clause_at(in ast, list_at(in ast, e.e, c));
+        let inner = mutable_locals(in ast, clause.body);
+        let mut walk = expression_walk(in ast, false);
+        walk.start(clause.body);
+        while let Option::Some(id) = walk.next(in ast) {
+            let x = expr_at(in ast, id);
+            if x.kind != EX_ASSIGN {
+                continue;
+            }
+            let target = expr_at(in ast, x.b);
+            if target.kind != EX_NAME {
+                continue;
+            }
+            let mut captured = false;
+            for name in outer.as_slice() {
+                captured = captured || name == target.a;
+            }
+            for name in inner.as_slice() {
+                captured = captured && name != target.a;
+            }
+            if captured {
+                let at = widen_u64(x.start);
+                advise(
+                    inout found,
+                    check_id(CheckedRule::IgnoredValue, HandlerCheck::CapturedHandlerState),
+                    fi,
+                    at,
+                    widen_u64(x.end),
+                );
+                return;
+            }
+        }
+    }
+}
+
+// A loop-free, non-recursive function with an ungraded resource effect.
+pub fn effect_grade(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let shown = header(in ast, in tokens, in bytes, f);
+    let row = shown.as_slice();
+    let marker = "eff[".as_bytes();
+    let mut at: u64 = 0;
+    let mut has_row = false;
+    if row.len() >= marker.len() {
+        for i in 0..((row.len() -% marker.len()) +% 1) {
+            if row[i..(i +% marker.len())].eq(in marker) {
+                at = i;
+                has_row = true;
+            }
+        }
+    }
+    if !has_row {
+        return;
+    }
+    let effects = row[at..row.len()];
+    let ungraded = contains(in effects, in ALLOC.as_bytes())
+        && !contains(in effects, in GRADED_ALLOC.as_bytes());
+    if !ungraded {
+        return;
+    }
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_LOOP || e.kind == EX_FOR {
+            return;
+        }
+        if e.kind == EX_CALL
+            && expr_at(in ast, e.a).kind == EX_NAME
+            && expr_at(in ast, e.a).a == f.name
+        {
+            return;
+        }
+    }
+    let body = expr_at(in ast, f.body);
+    let start = widen_u64(f.start);
+    advise(
+        inout found,
+        check_id(CheckedRule::UnusedEffect, UnusedEffectCheck::UngradedResourceEffect),
+        fi,
+        start,
+        widen_u64(body.start),
+    );
+}
+
+// A callback parameter whose type has no row, only ever called.
+pub fn colorless(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let shown = header(in ast, in tokens, in bytes, f);
+    if contains(in shown.as_slice(), in ":eff".as_bytes()) {
+        return;
+    }
+    for i in 0..list_len(in ast, f.params) {
+        let p = parameter(in ast, f, i);
+        let declared = squeeze(in tokens, in bytes, widen_u64(p.start), widen_u64(p.end));
+        if !contains(in declared.as_slice(), in ":fn(".as_bytes())
+            || contains(in declared.as_slice(), in "eff".as_bytes())
+        {
+            continue;
+        }
+        let mut calls: u64 = 0;
+        let mut walk = expression_walk(in ast, true);
+        walk.start(f.body);
+        while let Option::Some(id) = walk.next(in ast) {
+            let e = expr_at(in ast, id);
+            if e.kind == EX_CALL
+                && expr_at(in ast, e.a).kind == EX_NAME
+                && expr_at(in ast, e.a).a == p.name
+            {
+                calls = calls +% 1;
+            }
+        }
+        if calls != 0 && uses(in ast, f.body, p.name) == calls {
+            let start = widen_u64(p.start);
+            advise(
+                inout found,
+                check_id(CheckedRule::Mode, ModeCheck::ColorlessCallback),
+                fi,
+                start,
+                widen_u64(p.end),
+            );
+        }
+    }
+}
+
+// In a function that can be cancelled: a loop or a lock taken before the first
+// check of the same block, and a buffer copied to hand to output.
+pub fn cancellation(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    block: ExprNode,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let shown = header(in ast, in tokens, in bytes, f);
+    if !contains(in shown.as_slice(), in "Cancel".as_bytes()) {
+        return;
+    }
+    let count = list_len(in ast, block.a);
+    let mut early = none();
+    for i in 0..count {
+        let held = statement(in ast, block, i);
+        if held.value == none() {
+            continue;
+        }
+        let e = expr_at(in ast, held.value);
+        let written = squeeze_expr(in tokens, in bytes, e);
+        if contains(in written.as_slice(), in "Cancel::check(".as_bytes()) {
+            if early != none() {
+                let work = expr_at(in ast, early);
+                let start = widen_u64(work.start);
+                advise(
+                    inout found,
+                    check_id(CheckedRule::Cancel, CancelCheck::WorkBeforeCancelCheck),
+                    fi,
+                    start,
+                    widen_u64(work.end),
+                );
+            }
+            break;
+        }
+        if early == none()
+            && (e.kind == EX_FOR
+                || e.kind == EX_LOOP
+                || contains(in written.as_slice(), in ".lock(".as_bytes())
+                || contains(in written.as_slice(), in "acquire".as_bytes()))
+        {
+            early = held.value;
+        }
+    }
+    // `let mut c = ChunkSeq::new[u8](); c.extend(in buf); write(.., c)`
+    for i in 0..count {
+        let held = statement(in ast, block, i);
+        if held.kind != STMT_LET || !held.mutable || held.pat == none() || held.value == none() {
+            continue;
+        }
+        let p = pat_at(in ast, held.pat);
+        let made = squeeze_expr(in tokens, in bytes, expr_at(in ast, held.value));
+        if p.kind != PAT_BIND || !text_eq(in made, in "ChunkSeq::new[u8]()") {
+            continue;
+        }
+        let copy = lint_name_bytes(in ast, p.a);
+        let mut lent = ChunkSeq::new[u8]();
+        lent.extend(in copy.as_slice());
+        put(inout lent, in ".extend(in");
+        let mut copied = none();
+        for j in (i +% 1)..count {
+            let next = statement(in ast, block, j);
+            if next.value == none() {
+                continue;
+            }
+            let e = expr_at(in ast, next.value);
+            let written = squeeze_expr(in tokens, in bytes, e);
+            if text_starts(in written.as_slice(), in lent.as_slice()) {
+                copied = next.value;
+            } else if copied != none() && e.kind == EX_CALL && uses(in ast, next.value, p.a) != 0 {
+                let callee = callee_text(in ast, in tokens, in bytes, e);
+                if contains(in callee.as_slice(), in "write".as_bytes())
+                    || contains(in callee.as_slice(), in "send".as_bytes())
+                {
+                    let at = expr_at(in ast, copied);
+                    let start = widen_u64(at.start);
+                    advise(
+                        inout found,
+                        check_id(CheckedRule::Cancel, CancelCheck::CopiedIoBuffer),
+                        fi,
+                        start,
+                        widen_u64(at.end),
+                    );
+                }
+                break;
+            }
+        }
+    }
+}
+
+// The name the self type of an implementation spells, or `none()`.
+fn self_name(in ast: Ast, ty: u32) -> u32 {
+    if ty == none() {
+        return none();
+    }
+    let node = type_at(in ast, ty);
+    if node.kind == TYPE_NAMED {
+        node.a
+    } else {
+        none()
+    }
+}
+
+// A private one-field struct that has trait implementations and nothing else.
+pub fn newtype_model(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in sorted: Slice[u32],
+    f: FnNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    for i in 0..ast.m_items.len() {
+        let item = item_at(in ast, i);
+        if item.kind != ITEM_CONFORMANCE {
+            continue;
+        }
+        let conf = match ast.confs.get(idx_from_raw[ConfNode](item.node)) {
+            Option::Some(conf) => conf,
+            Option::None => continue,
+        };
+        if conf.model != none() || conf.methods == none() || list_len(in ast, conf.methods) == 0 {
+            continue;
+        }
+        let first = list_at(in ast, conf.methods, 0);
+        let start = widen_u64(f.start);
+        if start < widen_u64(conf.start) || widen_u64(f.end) > widen_u64(conf.end) {
+            continue;
+        }
+        // Report each wrapper once, at its first method.
+        for other in 0..sorted.len() {
+            let g = lint_fn_node(in ast, sorted.try_get(other).unwrap_or(0));
+            if widen_u64(g.start) >= widen_u64(conf.start) && widen_u64(g.start) < start {
+                return;
+            }
+        }
+        let name = self_name(in ast, conf.self_ty);
+        if name == none() || !is_private(in ast, name) || first == none() {
+            continue;
+        }
+        let spelled = lint_name_bytes(in ast, name);
+        let adt = match adt_named(in ast, in spelled.as_slice()) {
+            Option::Some(adt) => adt,
+            Option::None => continue,
+        };
+        if adt.is_enum || list_len(in ast, adt.variants) != 1 {
+            continue;
+        }
+        let mut fields: u64 = 0;
+        if let Option::Some(variant) = ast.variants.get(
+            idx_from_raw[VariantNode](list_at(in ast, adt.variants, 0)),
+        ) {
+            fields = list_len(in ast, variant.fields);
+        }
+        let mut inherent = false;
+        for j in 0..ast.m_items.len() {
+            let other = item_at(in ast, j);
+            if other.kind == ITEM_IMPL {
+                if let Option::Some(block) = ast.impls.get(idx_from_raw[ImplNode](other.node)) {
+                    let target = self_name(in ast, block.ty);
+                    if target != none() {
+                        let shown = lint_name_bytes(in ast, target);
+                        inherent = inherent || shown.as_slice().eq(in spelled.as_slice());
+                    }
+                }
+            }
+        }
+        if fields == 1 && !inherent {
+            advise(
+                inout found,
+                check_id(CheckedRule::RedundantFlow, FlowCheck::WrapperOnlyForTraits),
+                fi,
+                start,
+                widen_u64(expr_at(in ast, f.body).start),
+            );
+        }
+    }
+}
+
+// The byte ranges that only contracts read: the clauses of a header and the
+// arguments of `assert` and `invariant`.
+struct Ranges {
+    starts: ChunkSeq[u64],
+    ends: ChunkSeq[u64],
+}
+
+fn in_contract(in ranges: Ranges, at: u64) -> bool {
+    for i in 0..ranges.starts.len() {
+        if ranges.starts.try_get(i).unwrap_or(0) <= at && at < ranges.ends.try_get(i).unwrap_or(0) {
+            return true;
+        }
+    }
+    false
+}
+
+// The contract ranges of the function body and header `[from, to)`.
+fn contract_ranges(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    from: u64,
+    body: u64,
+    to: u64,
+) -> Ranges {
+    let mut ranges = Ranges { starts: ChunkSeq::new[u64](), ends: ChunkSeq::new[u64]() };
+    let mut i = token_at(in tokens, from);
+    while i < tokens.start.len() && tokens_start(in tokens, i) < to {
+        let at = tokens_start(in tokens, i);
+        if at < body
+            && (token_is(in tokens, in bytes, i, in "requires")
+                || token_is(in tokens, in bytes, i, in "ensures")
+                || token_is(in tokens, in bytes, i, in "decreases"))
+        {
+            ranges.starts.push(at);
+            ranges.ends.push(body);
+        } else if token_is(in tokens, in bytes, i, in "assert")
+            || token_is(in tokens, in bytes, i, in "invariant")
+        {
+            let mut j = significant(in tokens, i +% 1);
+            let mut depth: u64 = 0;
+            while j < tokens.start.len() {
+                if token_is(in tokens, in bytes, j, in "(")
+                    || token_is(in tokens, in bytes, j, in "{")
+                {
+                    depth = depth +% 1;
+                } else if token_is(in tokens, in bytes, j, in ")")
+                    || token_is(in tokens, in bytes, j, in "}")
+                {
+                    depth = if depth == 0 { 0 } else { depth -% 1 };
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j = j +% 1;
+            }
+            ranges.starts.push(at);
+            ranges.ends.push(
+                if j < tokens.start.len() {
+                    token_end(in tokens, j)
+                } else {
+                    to
+                }
+            );
+        }
+        i = i +% 1;
+    }
+    ranges
+}
+
+// A parameter that only the contracts of its function read.
+pub fn ghost_parameters(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let body = expr_at(in ast, f.body);
+    let from = widen_u64(f.start);
+    let body_start = widen_u64(body.start);
+    let to = widen_u64(body.end);
+    let ranges = contract_ranges(in tokens, in bytes, from, body_start, to);
+    if ranges.starts.is_empty() {
+        return;
+    }
+    for i in 0..list_len(in ast, f.params) {
+        let p = parameter(in ast, f, i);
+        let first = token_at(in tokens, widen_u64(p.start));
+        if token_is(in tokens, in bytes, first, in "ghost") || uses(in ast, f.body, p.name) != 0 {
+            continue;
+        }
+        let name = lint_name_bytes(in ast, p.name);
+        let mut read: u64 = 0;
+        let mut live: u64 = 0;
+        let mut t = token_at(in tokens, from);
+        while t < tokens.start.len() && tokens_start(in tokens, t) < to {
+            let lo = tokens_start(in tokens, t);
+            let hi = token_end(in tokens, t);
+            if lo <= hi && hi <= bytes.len() && bytes[lo..hi].eq(in name.as_slice()) {
+                if in_contract(in ranges, lo) {
+                    read = read +% 1;
+                } else {
+                    live = live +% 1;
+                }
+            }
+            t = t +% 1;
+        }
+        // The one live mention is the parameter's declaration.
+        if read != 0 && live == 1 {
+            let start = widen_u64(p.start);
+            advise(
+                inout found,
+                check_id(CheckedRule::Ghost, GhostCheck::ContractOnlyValue),
+                fi,
+                start,
+                widen_u64(p.end),
+            );
+        }
+    }
+}
+
+// Whether `sym` names a credential or personal data.
+fn is_sensitive(in ast: Ast, sym: u32) -> bool {
+    let name = lint_name_bytes(in ast, sym);
+    let mut sensitive = false;
+    for word in [
+        "password", "passwd", "secret", "api_key", "private_key", "access_token", "auth_token",
+        "email", "ssn",
+    ] {
+        sensitive = sensitive || name.as_slice().eq(in word.as_bytes());
+    }
+    sensitive
+}
+
+// Whether the tree under `root` reads a sensitive name or field, or a local
+// bound from one.
+fn reads_sensitive(in ast: Ast, root: u32, in tainted: ChunkSeq[u32]) -> bool {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_NAME {
+            if is_sensitive(in ast, e.a) {
+                return true;
+            }
+            for name in tainted.as_slice() {
+                if name == e.a {
+                    return true;
+                }
+            }
+        } else if e.kind == EX_FIELD && is_sensitive(in ast, e.b) {
+            return true;
+        }
+    }
+    false
+}
+
+fn output_call(in callee: ChunkSeq[u8]) -> bool {
+    let text = callee.as_slice();
+    text_starts(in callee.as_slice(), in "write_".as_bytes())
+        || text_starts(in callee.as_slice(), in "print".as_bytes())
+        || text_starts(in callee.as_slice(), in "log_".as_bytes())
+        || contains(in text, in "::write".as_bytes())
+        || contains(in text, in "emit_attr".as_bytes())
+}
+
+// The bindings of `body` that hold a sensitive value unredacted.
+fn tainted_names(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], body: u32) -> ChunkSeq[u32] {
+    let mut tainted = ChunkSeq::new[u32]();
+    let mut walk = expression_walk(in ast, true);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_BLOCK {
+            for i in 0..list_len(in ast, e.a) {
+                let s = statement(in ast, e, i);
+                if s.kind == STMT_LET
+                    && s.pat != none()
+                    && s.value != none()
+                    && reads_sensitive(in ast, s.value, in tainted)
+                {
+                    let p = pat_at(in ast, s.pat);
+                    let value = squeeze_expr(in tokens, in bytes, expr_at(in ast, s.value));
+                    if p.kind == PAT_BIND
+                        && !contains(in value.as_slice(), in "redact".as_bytes())
+                    {
+                        tainted.push(p.a);
+                    }
+                }
+            }
+        }
+    }
+    tainted
+}
+
+// A credential or personal value that reaches an output without redaction.
+pub fn secrecy(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let tainted = tainted_names(in ast, in tokens, in bytes, f.body);
+    let mut seen = expression_walk(in ast, true);
+    seen.start(f.body);
+    while let Option::Some(id) = seen.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind != EX_CALL {
+            continue;
+        }
+        let callee = callee_text(in ast, in tokens, in bytes, e);
+        if !output_call(in callee) {
+            continue;
+        }
+        let count = list_len(in ast, e.c);
+        // With more than one argument, the first names where to write.
+        let data = if count > 1 { 1 } else { 0 };
+        for i in data..count {
+            let passed = argument(in ast, e, i);
+            let written = squeeze_expr(in tokens, in bytes, expr_at(in ast, passed.expr));
+            // The buffer a writer fills is its `inout` argument.
+            if passed.pass == 0
+                && !contains(in written.as_slice(), in "redact".as_bytes())
+                && reads_sensitive(in ast, passed.expr, in tainted)
+            {
+                let start = widen_u64(e.start);
+                advise(
+                    inout found,
+                    check_id(CheckedRule::Secret, SecretCheck::UnredactedSensitiveValue),
+                    fi,
+                    start,
+                    widen_u64(e.end),
+                );
+                break;
+            }
+        }
+    }
+}

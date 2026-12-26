@@ -1,0 +1,362 @@
+//! Trait methods with effects or `Fail` called through a `dyn` value: a method
+//! that only fails is a vtable slot, and a method with handler effects runs
+//! under the caller's handlers. The exit status is the number of the first case
+//! that fails, or 0.
+
+effect Stop {
+    fn stop(v: i64) -> i64;
+}
+
+effect Ask {
+    fn ask(v: i64) -> i64;
+}
+
+linear effect Log {
+    fn note(v: i64) -> i64;
+}
+
+linear effect Net {
+    fn emit(v: i64) -> i64;
+}
+
+trait Eat {
+    fn eat(sink self) -> i64 eff [Fail[RuntimeError]];
+}
+
+struct Meal {
+    x: i64,
+}
+
+impl Eat for Meal {
+    fn eat(sink self) -> i64 eff [Fail[RuntimeError]] {
+        84 / (self.x -% 1) +% 1
+    }
+}
+
+trait Settle {
+    fn settle(sink self) -> i64 eff [Stop];
+}
+
+struct Order {
+    id: i64,
+    qty: i64,
+}
+
+impl Settle for Order {
+    fn settle(sink self) -> i64 eff [Stop] {
+        let Order { id, qty } = self;
+        Stop::stop(id +% qty) +% 1000
+    }
+}
+
+trait Job {
+    fn finish(sink self) -> i64 eff [Log, Fail[RuntimeError]];
+}
+
+struct Ticket {
+    id: i64,
+    words: (i64, i64),
+}
+
+impl Job for Ticket {
+    fn finish(sink self) -> i64 eff [Log, Fail[RuntimeError]] {
+        let (n, m) = self.words;
+        Log::note(self.id +% n +% m)
+    }
+}
+
+impl Job for i64 {
+    fn finish(sink self) -> i64 eff [Log, Fail[RuntimeError]] {
+        Log::note(self)
+    }
+}
+
+trait Transport {
+    fn send(inout self, v: i64) -> i64 eff [Net];
+    fn peek(in self) -> i64;
+}
+
+struct Echo {
+    k: i64,
+}
+
+struct Count {
+    n: i64,
+}
+
+impl Transport for Echo {
+    fn send(inout self, v: i64) -> i64 eff [Net] {
+        Net::emit(v +% self.k)
+    }
+
+    fn peek(in self) -> i64 {
+        self.k
+    }
+}
+
+impl Transport for Count {
+    fn send(inout self, v: i64) -> i64 eff [Net] {
+        self.n = self.n +% 1;
+        Net::emit(v) +% self.n *% 1000
+    }
+
+    fn peek(in self) -> i64 {
+        self.n
+    }
+}
+
+// `Spare` is never boxed, so a call through `dyn Relay` never selects it.
+trait Relay {
+    fn relay(inout self, v: i64) -> i64 eff [Net];
+}
+
+impl Relay for Echo {
+    fn relay(inout self, v: i64) -> i64 eff [Net] {
+        Net::emit(v +% self.k)
+    }
+}
+
+struct Spare {
+    n: i64,
+}
+
+impl Relay for Spare {
+    fn relay(inout self, v: i64) -> i64 eff [Net] {
+        Net::emit(v +% self.n)
+    }
+}
+
+trait Bump {
+    fn bump(inout self) -> i64 eff [Ask];
+}
+
+impl Bump for i64 {
+    fn bump(inout self) -> i64 eff [Ask] {
+        self = self +% 1;
+        Ask::ask(self)
+    }
+}
+
+trait Read {
+    fn read(in self) -> i64 eff [Ask];
+}
+
+struct Cell {
+    k: i64,
+}
+
+impl Read for Cell {
+    fn read(in self) -> i64 eff [Ask] {
+        Ask::ask(self.k)
+    }
+}
+
+trait Wrap {
+    fn wrap(in self, v: i64) -> i64 eff [Ask];
+}
+
+impl Wrap for Cell {
+    fn wrap(in self, v: i64) -> i64 eff [Ask] {
+        let inner: Box[dyn Read] = Box::new(Cell { k: self.k +% v });
+        inner.read()
+    }
+}
+
+const FAILED_CASE: i32 = 1;
+const ABORTED_SINK_CASE: i32 = 2;
+const CONSUMED_CASE: i32 = 3;
+const LATE_HANDLER_CASE: i32 = 4;
+const UNBUILT_CASE: i32 = 5;
+const SEQUENCE_CASE: i32 = 6;
+const SCALAR_SELF_CASE: i32 = 7;
+const NESTED_CASE: i32 = 8;
+
+fn eat(sink meal: Box[dyn Eat]) -> i64 eff [Fail[RuntimeError]] {
+    meal.eat()
+}
+
+fn failed() -> i64 {
+    let meal: Box[dyn Eat] = Box::new(Meal { x: 1 });
+    handle Fail[RuntimeError] in {
+        eat(sink meal)
+    } with {
+        return x => x,
+        raise(e, k) => -1,
+    }
+}
+
+fn aborted_sink() -> i64 {
+    let order: Box[dyn Settle] = Box::new(Order { id: 3, qty: 2 });
+    handle Stop in {
+        order.settle()
+    } with {
+        return x => x,
+        stop(v, k) => v +% 100,
+    }
+}
+
+fn words(n: i64) -> (i64, i64) {
+    (n, n)
+}
+
+fn run_job(sink job: dyn Job) -> i64 eff [Log, Fail[RuntimeError]] {
+    job.finish()
+}
+
+fn consumed() -> i64 {
+    let boxed: Box[dyn Job] = Box::new(Ticket { id: 10, words: words(1) });
+    let plain: Box[dyn Job] = Box::new[dyn Job](7);
+    handle Fail[RuntimeError] in {
+        handle Log state calls = 0 in {
+            let a = boxed.finish();
+            let b = run_job(sink Ticket { id: 20, words: words(2) });
+            let c = plain.finish();
+            a *% 10000 +% b *% 100 +% c
+        } with {
+            return (x, calls) => x *% 10 +% calls,
+            note(v, calls, k) => k(v +% 1, calls +% 1),
+        }
+    } with {
+        return x => x,
+        raise(e, k) => -1,
+    }
+}
+
+struct Session {
+    link: Box[dyn Transport],
+    sent: i64,
+}
+
+impl Session {
+    fn push(inout self, v: i64) -> i64 eff [Net] {
+        self.sent = self.sent +% 1;
+        self.link.send(v)
+    }
+}
+
+fn open(echo: bool) -> Session {
+    if echo {
+        Session { link: Box::new(Echo { k: 5 }), sent: 0 }
+    } else {
+        Session { link: Box::new(Count { n: 0 }), sent: 0 }
+    }
+}
+
+// Both sessions are boxed before either handler is installed.
+fn late_handler() -> i64 {
+    let mut s = open(true);
+    let mut t = open(false);
+    let first = handle Net in {
+        s.push(1)
+    } with {
+        return x => x,
+        emit(v, k) => k(v *% 3),
+    };
+    let second = handle Net in {
+        t.push(2) +% t.push(2)
+    } with {
+        return x => x,
+        emit(v, k) => k(v +% 100),
+    };
+    first *% 100000 +% second +% s.sent +% t.sent
+}
+
+fn unbuilt() -> i64 {
+    let mut b: Box[dyn Relay] = Box::new(Echo { k: 2 });
+    handle Net in {
+        b.relay(5)
+    } with {
+        return x => x,
+        emit(v, k) => k(v *% 3),
+    }
+}
+
+fn link(i: i64) -> Box[dyn Transport] {
+    if i == 1 {
+        Box::new(Count { n: 0 })
+    } else {
+        Box::new(Echo { k: i })
+    }
+}
+
+fn rounds() -> i64 eff [Net, Fail[RuntimeError]] {
+    let mut links: ChunkSeq[Box[dyn Transport]] = ChunkSeq::new[Box[dyn Transport]]();
+    links.push(link(0));
+    links.push(link(1));
+    links.push(link(2));
+    let a = links[0].send(1) +% links[1].send(1) +% links[2].send(1);
+    let b = links[0].send(1) +% links[1].send(1) +% links[2].send(1);
+    a +% b
+}
+
+fn sequence() -> i64 {
+    handle Fail[RuntimeError] in {
+        handle Net state seen = 0 in {
+            rounds()
+        } with {
+            return (x, seen) => x *% 100 +% seen,
+            emit(v, seen, k) => k(v, seen +% 1),
+        }
+    } with {
+        return x => x,
+        raise(e, k) => -1,
+    }
+}
+
+fn bumps() -> i64 eff [Ask] {
+    let mut n: Box[dyn Bump] = Box::new[dyn Bump](5);
+    let x = n.bump();
+    let y = n.bump();
+    x *% 100 +% y
+}
+
+fn scalar_self() -> i64 {
+    handle Ask in {
+        bumps()
+    } with {
+        return x => x,
+        ask(v, k) => k(v +% 1),
+    }
+}
+
+fn wrapped() -> i64 eff [Ask] {
+    let outer: Box[dyn Wrap] = Box::new(Cell { k: 9 });
+    outer.wrap(1)
+}
+
+fn nested() -> i64 {
+    handle Ask in {
+        wrapped()
+    } with {
+        return x => x,
+        ask(v, k) => k(v +% 1),
+    }
+}
+
+fn main() -> i32 {
+    if failed() != -1 {
+        return FAILED_CASE;
+    }
+    if aborted_sink() != 105 {
+        return ABORTED_SINK_CASE;
+    }
+    if consumed() != 1325083 {
+        return CONSUMED_CASE;
+    }
+    if late_handler() != 1803207 {
+        return LATE_HANDLER_CASE;
+    }
+    if unbuilt() != 21 {
+        return UNBUILT_CASE;
+    }
+    if sequence() != 301006 {
+        return SEQUENCE_CASE;
+    }
+    if scalar_self() != 708 {
+        return SCALAR_SELF_CASE;
+    }
+    if nested() != 11 {
+        return NESTED_CASE;
+    }
+    0
+}

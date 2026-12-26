@@ -24,7 +24,6 @@ const APPLY_RETIREMENTS: u8 = 2;
 pub const MIN_RESET_LEN: u64 = 21;
 const FIRST_CID_BYTE: u64 = 1;
 pub const PREFERRED_SEQ: u64 = 1;
-pub const NO_ID: u64 = 18446744073709551615;
 
 pub copy enum RouteError {
     InvalidId,
@@ -36,8 +35,9 @@ pub copy enum RouteError {
     UnconfirmedRoute,
 }
 
+// An empty slot has no sequence number.
 pub copy struct Id {
-    seq: u64,
+    seq: Option[u64],
     len: u64,
     token: bool,
     announce: bool,
@@ -64,7 +64,7 @@ fn require(ok: bool) eff [Fail[RouteError]] {
 pub fn id(in ids: Ids, slot: u64) -> Id {
     match ids.entries.try_get(slot) {
         Option::Some(v) => v,
-        Option::None => Id { seq: NO_ID, len: 0, token: false, announce: false },
+        Option::None => Id { seq: Option::None, len: 0, token: false, announce: false },
     }
 }
 
@@ -99,23 +99,23 @@ fn insert(inout ids: Ids, seq: u64, in cid: Slice[u8], in token: Slice[u8], anno
     );
     let mut seqs = ChunkSeq::new[u64]();
     let mut matches = ChunkSeq::new[bool]();
-    seqs.resize(ids.entries.len(), NO_ID);
+    seqs.resize(ids.entries.len(), 0);
     matches.resize(ids.entries.len(), false);
     let mut used: u64 = 0;
     let mut free = ids.entries.len();
     for i in 0..ids.entries.len() {
         let entry = id(in ids, i);
-        if entry.seq == NO_ID {
+        let Option::Some(held) = entry.seq else {
             free = i;
             continue;
-        }
+        };
         let at = i *% STRIDE;
         let start = at +% MAX_CID_LEN;
         let equal_cid = same(in ids.storage[at..at +% entry.len], in cid);
         let equal_token = entry.token
             && same(in ids.storage[start..start +% RESET_TOKEN_LEN], in token);
-        require(entry.seq == seq || (!equal_cid && !equal_token));
-        seqs.try_set(used, entry.seq);
+        require(held == seq || (!equal_cid && !equal_token));
+        seqs.try_set(used, held);
         matches.try_set(used, equal_cid && equal_token);
         used = used +% 1;
     }
@@ -138,7 +138,12 @@ fn insert(inout ids: Ids, seq: u64, in cid: Slice[u8], in token: Slice[u8], anno
     let start = at +% MAX_CID_LEN;
     put(inout ids.storage, at, in cid);
     put(inout ids.storage, start, in token);
-    let entry = Id { seq, len: cid.len(), token: token.try_get(0) != Option::None, announce };
+    let entry = Id {
+        seq: Option::Some(seq),
+        len: cid.len(),
+        token: token.try_get(0) != Option::None,
+        announce,
+    };
     if free == ids.entries.len() {
         ids.entries.push(entry);
     } else {
@@ -193,7 +198,7 @@ fn issue_local(inout ids: Ids, in cid: Slice[u8], in token: Slice[u8], announce:
 
 pub fn destination(in ids: Ids, slot: u64) -> ChunkSeq[u8] eff [Fail[RouteError]] {
     let entry = id(in ids, slot);
-    if entry.seq == NO_ID {
+    if entry.seq == Option::None {
         Fail::raise(RouteError::UnknownDestination);
     }
     let at = slot *% STRIDE;
@@ -209,7 +214,7 @@ pub fn identify(in ids: Ids, in packet: Slice[u8]) -> u64 eff [Fail[RouteError]]
         for i in 0..ids.entries.len() {
             let entry = id(in ids, i);
             let at = i *% STRIDE;
-            if entry.seq != NO_ID
+            if entry.seq != Option::None
                 && same(in ids.storage[at..at +% entry.len], in packet[start..end])
             {
                 return i;
@@ -228,7 +233,7 @@ pub fn reset(in ids: Ids, in packet: Slice[u8]) -> bool eff [Ffi[Crypto]] {
     for i in 0..ids.entries.len() {
         let entry = id(in ids, i);
         let at = i *% STRIDE +% MAX_CID_LEN;
-        if entry.seq != NO_ID && entry.token {
+        if entry.seq != Option::None && entry.token {
             matched = ct_eq(
                 in ids.storage[at..at +% RESET_TOKEN_LEN],
                 in packet[end -% RESET_TOKEN_LEN..end],
@@ -239,33 +244,28 @@ pub fn reset(in ids: Ids, in packet: Slice[u8]) -> bool eff [Ffi[Crypto]] {
     matched
 }
 
-pub fn spare(in ids: Ids) -> u64 {
-    let mut seqs = ChunkSeq::new[u64]();
-    seqs.resize(ids.entries.len(), NO_ID);
+pub fn spare(in ids: Ids) -> Option[u64] {
+    let mut seqs = ChunkSeq::new[Option[u64]]();
+    seqs.resize(ids.entries.len(), Option::None);
     for i in 0..ids.entries.len() {
         seqs.try_set(i, id(in ids, i).seq);
     }
-    let slot = lifecycle_cids_spare_peer(in seqs.as_slice(), id(in ids, ids.active).seq);
-    if id(in ids, slot).seq == NO_ID {
-        NO_ID
-    } else {
-        slot
-    }
+    lifecycle_cids_spare_peer(in seqs.as_slice(), id(in ids, ids.active).seq)
 }
 
 fn remove(inout ids: Ids, slot: u64) {
     let mut entry = id(in ids, slot);
-    entry.seq = NO_ID;
+    entry.seq = Option::None;
     entry.announce = false;
     ids.entries.try_set(slot, entry);
 }
 
 pub fn retire_local(inout ids: Ids, seq: u64, received: u64) eff [Fail[RouteError]] {
-    if seq >= ids.next_seq || seq == id(in ids, received).seq {
+    if seq >= ids.next_seq || id(in ids, received).seq == Option::Some(seq) {
         Fail::raise(RouteError::InvalidRetirement);
     }
     for i in 0..ids.entries.len() {
-        if id(in ids, i).seq == seq {
+        if id(in ids, i).seq == Option::Some(seq) {
             remove(inout ids, i);
         }
     }
@@ -284,8 +284,7 @@ fn queue(inout ids.{retiring}: Ids, seq: u64) eff [Fail[RouteError]] {
 }
 
 fn retire_peer(inout ids: Ids, slot: u64) eff [Fail[RouteError]] {
-    let seq = id(in ids, slot).seq;
-    if seq != NO_ID {
+    if let Option::Some(seq) = id(in ids, slot).seq {
         queue(inout ids, seq);
         remove(inout ids, slot);
     }
@@ -321,8 +320,7 @@ fn compact(inout ids.{retire_prior_to, retired}: Ids) {
 }
 
 pub fn release(inout ids: Ids, slot: u64) eff [Fail[RouteError]] {
-    let seq = id(in ids, slot).seq;
-    if seq != NO_ID {
+    if let Option::Some(seq) = id(in ids, slot).seq {
         retire_peer(inout ids, slot);
         ids.retired.push(seq);
         compact(inout ids);
@@ -355,9 +353,11 @@ pub fn learn(
         == APPLY_RETIREMENTS
     {
         for i in 0..ids.entries.len() {
-            if id(in ids, i).seq < retire_prior_to {
-                replace = replace || i == ids.active;
-                retire_peer(inout ids, i);
+            if let Option::Some(held) = id(in ids, i).seq {
+                if held < retire_prior_to {
+                    replace = replace || i == ids.active;
+                    retire_peer(inout ids, i);
+                }
             }
         }
         ids.retire_prior_to = retire_prior_to;
@@ -366,7 +366,7 @@ pub fn learn(
     insert(inout ids, seq, in cid, in token, false);
     if replace {
         for i in 0..ids.entries.len() {
-            if id(in ids, i).seq != NO_ID {
+            if id(in ids, i).seq != Option::None {
                 ids.active = i;
                 break;
             }
@@ -397,11 +397,14 @@ pub fn control(inout local: Ids, inout peer.{retiring}: Ids, inout dst: Slice[u8
     }
     for i in 0..local.entries.len() {
         let mut entry = id(in local, i);
+        let Option::Some(seq) = entry.seq else {
+            continue;
+        };
         if entry.announce {
             let at = i *% STRIDE;
             let start = at +% MAX_CID_LEN;
             let frame = FrameW::NewConnectionId {
-                seq: entry.seq,
+                seq,
                 retire_prior_to: 0,
                 cid: Sp { start: 0, len: entry.len },
                 reset_token: 0,
@@ -428,13 +431,13 @@ test {
             let token = "abcdefghijklmnop".as_bytes();
             learn(inout ids, 1, 0, in "new".as_bytes(), in token);
             learn(inout ids, 1, 0, in "new".as_bytes(), in token);
-            let once = ids.entries.len() == 2 && spare(in ids) == 1;
+            let once = ids.entries.len() == 2 && spare(in ids) == Option::Some(1);
             learn(inout ids, 2, 1, in "two".as_bytes(), in "ponmlkjihgfedcba".as_bytes());
             learn(inout ids, 0, 0, in "old".as_bytes(), in token);
             once
                 && ids.retiring.len() == 1
                 && ids.retiring.try_get(0) == Option::Some(0)
-                && id(in ids, ids.active).seq != 0
+                && id(in ids, ids.active).seq != Option::Some(0)
                 && ids.entries.len() == 2
         } with {
             return value => value,
@@ -462,7 +465,7 @@ test {
             release(inout ids, 1);
             ids.retiring.clear();
             learn(inout ids, 1, 0, in "new".as_bytes(), in token);
-            spare(in ids) == NO_ID && ids.retiring.try_get(0) == Option::Some(1)
+            spare(in ids) == Option::None && ids.retiring.try_get(0) == Option::Some(1)
         } with {
             return value => value,
             raise(_, _) => false,

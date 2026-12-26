@@ -95,6 +95,35 @@ pub copy struct Field {
     ty: u32,
     // mode + 1, or 0 when the field inherits its component kind
     modality: u8,
+    // `FIELD_HOT` or `FIELD_COLD` in a `tiled(N) struct`, else 0
+    temperature: u8,
+}
+
+pub const FIELD_HOT: u8 = 1;
+pub const FIELD_COLD: u8 = 2;
+// A world field's mode word on the wire: the modality, with the
+// temperature in the byte above it.
+const TEMPERATURE_SHIFT: u32 = 8;
+
+// The mode word of a field with the wire modality `modality` and the
+// temperature `temperature`.
+pub fn mode_word(modality: u64, temperature: u8) -> u64 {
+    modality | wrapping_shl_u64(widen_u64(temperature), TEMPERATURE_SHIFT)
+}
+
+// The mode word of `field` on the wire.
+pub fn field_mode_word(field: Field) -> u64 {
+    mode_word(widen_u64(field.modality), field.temperature)
+}
+
+// The field of a name, a type and a wire mode word.
+pub fn field_of_mode_word(name: u32, ty: u32, word: u64) -> Field {
+    Field {
+        name,
+        ty,
+        modality: wrapping_u8(word),
+        temperature: wrapping_u8(wrapping_shr_u64(word, TEMPERATURE_SHIFT)),
+    }
 }
 
 use self::names::{
@@ -199,6 +228,69 @@ pub fn known_new(inout names: Names) -> Known {
         option: names.intern(in "Option".as_bytes()),
         nonzero_u64: names.intern(in NONZERO_U64_NAME.as_bytes()),
     }
+}
+
+// The width that a literal's magnitude is compared in.
+const LITERAL_WORD_BITS: u32 = 64;
+
+// The one integer kind `ty` names, itself or through its type arguments and
+// tuple elements: NONE32 for no kind, and `found` unchanged for a part that
+// names none. `mixed` is set once two parts name different kinds.
+fn named_integer_kind(
+    in types: Types,
+    known: Known,
+    ty: u32,
+    found: u32,
+    inout mixed: bool,
+) -> u32 {
+    let kind = types.kind(ty);
+    if kind == TyKind::Named && known.is_integer(types.name(ty)) {
+        let name = types.name(ty);
+        if found != NONE32 && found != name {
+            mixed = true;
+        }
+        return name;
+    }
+    let mut result = found;
+    if kind == TyKind::Named || kind == TyKind::Tuple {
+        for i in 0..types.arity(ty) {
+            result = named_integer_kind(in types, known, types.arg(ty, i), result, inout mixed);
+        }
+    }
+    result
+}
+
+fn integer_width(known: Known, kind: u32) -> u32 {
+    if kind == known.u8_ || kind == known.i8_ {
+        8
+    } else if kind == known.u16_ || kind == known.i16_ {
+        16
+    } else if kind == known.u32_ || kind == known.i32_ {
+        32
+    } else {
+        LITERAL_WORD_BITS
+    }
+}
+
+// Makes the integer kind a function's `result` names the default of the
+// literals that nothing constrains, and answers whether it did: not for a
+// result that names no kind, two kinds, or `i64`.
+pub fn default_literals_to_result(inout types: Types, known: Known, result: u32) -> bool {
+    let mut mixed = false;
+    let kind = named_integer_kind(in types, known, result, NONE32, inout mixed);
+    if kind == NONE32 || mixed || kind == known.i64_ {
+        return false;
+    }
+    let spare = LITERAL_WORD_BITS -% integer_width(known, kind);
+    if kind == known.i128_ {
+        types.set_literal_default(kind, u64::MAX, u64::MAX);
+    } else if known.is_unsigned(kind) {
+        types.set_literal_default(kind, u64::MAX >>% spare, 0);
+    } else {
+        let max = u64::MAX >>% (spare +% 1);
+        types.set_literal_default(kind, max, max +% 1);
+    }
+    true
 }
 
 impl Known {
@@ -976,8 +1068,12 @@ impl World {
         let mut fields = ChunkSeq::with_capacity[Field](self.fields.len());
         for i in 0..self.fields.len() {
             match self.fields.try_get(i) {
-                Option::Some(field) =>
-                    fields.push(Field { name: field.name, ty: field.ty, modality: field.modality }),
+                Option::Some(field) => fields.push(Field {
+                    name: field.name,
+                    ty: field.ty,
+                    modality: field.modality,
+                    temperature: field.temperature,
+                }),
                 Option::None => {},
             }
         }
@@ -1119,7 +1215,7 @@ impl World {
     pub fn field(in self, i: u64) -> Field {
         match self.fields.try_get(i) {
             Option::Some(field) => field,
-            Option::None => Field { name: 0, ty: 0, modality: 0 },
+            Option::None => Field { name: 0, ty: 0, modality: 0, temperature: 0 },
         }
     }
 
@@ -2179,8 +2275,8 @@ test {
         let variable = types.named0(a);
         let next = types.named1(wrap, variable);
         world.generics.push(Generic { name: a, bound: TyMode::Copy, row: false });
-        world.fields.push(Field { name: a, ty: next, modality: 0 });
-        world.fields.push(Field { name: a, ty: variable, modality: 0 });
+        world.fields.push(Field { name: a, ty: next, modality: 0, temperature: 0 });
+        world.fields.push(Field { name: a, ty: variable, modality: 0, temperature: 0 });
         world.variants.push(Variant { name: wrap, fa: 0, fc: 2, named: false });
         world.adts.push(Adt {
             name: wrap,

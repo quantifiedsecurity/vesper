@@ -1074,6 +1074,10 @@ _FIELD_TESTS = """test {
         if ty == 2 && generics == 0 { MODE_LIFO_BIT } else { 0 }
     }
     fn cross_foreign(effects: u32) -> bool { effects == 1 }
+    fn cross_head(ty: u32) -> u32 { ty }
+    fn cross_beyond(head: u32, req: u64) -> u64 { req }
+    fn cross_self(name: u32) -> bool { false }
+    fn cross_receiver(id: u32, name: u32) -> u64 { 0 }
 
     fn cross_probe(bits: u64, ty: u32, pass: u8, receiver: bool, effects: u32, prior: bool) -> u64 {
         let mut lists = ChunkSeq::new[ListRef]();
@@ -1085,8 +1089,9 @@ _FIELD_TESTS = """test {
         let mut error: Option[GateDiagnostic] = Option::None;
         if prior { fail(inout error, GateReason::GhostLeak, cross_read(5)); }
         argument_crossing(
-            in cross_facts, in cross_marks, 1, 99, in lists, in cross_required, in cross_foreign,
-            in cross_read, inout error, receiver, f, p, v, pass, cross_read(7), 11,
+            in cross_facts, in cross_marks, 1, 99, in lists, in cross_required,
+            in cross_head, in cross_beyond, in cross_self, in cross_receiver,
+            in cross_foreign, in cross_read, inout error, receiver, false, 0, f, p, v, pass, cross_read(7), 11,
         );
         match error {
             Option::None => 0,
@@ -1918,7 +1923,7 @@ def _dispatch_input(ctx, root, resolver):
     body = _arena_bind(body, "plain(0)", "plain(missing, 0)")
     body = _arena_bind(body, "visit(in a, in g, inout s,", "step(inout s,")
     source = ctx.std.fs.read_to_string(root + "/" + _MODAL_CALLS)
-    call = _checker_piece(source, "pub fn call(", "    let mut f = bound_fn(in a, id);")
+    call = _checker_piece(source, "pub fn call(", "    let mut f = callee_fn(in a, id);")
     head = "pub fn call(\n    in a: Ast,\n    in g: ChunkSeq[u64],\n    inout s: Flow,\n    site: u32,"
     call = _arena_bind(call, head, args.replace("resolve[S]", "dispatch_call[S]") + "\n    seal_name: u32,\n    open_name: u32,")
     call = _arena_bind(call, ") -> Value {", ") -> (u32, u64, Value) {")
@@ -1945,10 +1950,14 @@ def _crossing_input(ctx, root):
     test = _arena_bind(test, "fn_node(in a, s.owner).generics", "caller_generics")
     test = _arena_bind(test, "scoped_facts(in a, in g,", "scoped(")
     test = _arena_bind(test, "annotation(in a,", "annotation(")
-    body = _checker_piece(calls, "        let required = if self_arg", "        for j in 0..list_len(in a, f.generics)")
+    body = _checker_piece(calls, "        let mut required = if self_arg", "        for j in 0..list_len(in a, f.generics)")
     body = _arena_bind(body, "list_len(in a,", "list_len(in lists,")
     body = _arena_bind(body, "annotation(in a,", "annotation(")
     body = _arena_bind(body, "requirements(in a, in g,", "requirements(")
+    body = _arena_bind(body, "type_name(in a, base_type(in a, p.ty))", "head_name(p.ty)")
+    body = _arena_bind(body, "beyond_shape(in a, in g,", "beyond_shape(")
+    body = _arena_bind(body, "is_self_name(in a,", "is_self_name(")
+    body = _arena_bind(body, "receiver_bounds(in a, in g,", "receiver_bounds(")
     body = _arena_bind(body, "scoped_facts(in a, in g,", "scoped(")
     body = _arena_bind(body, "has_ffi_effect(in a,", "has_ffi_effect(")
     body = _arena_bind(body, "definitely_contended(in a, in g, in s,", "definitely_contended(in scoped, in annotation, caller_generics, missing,")
@@ -1959,8 +1968,10 @@ def _crossing_input(ctx, root):
         fail, test.replace("none()", "missing"),
         "pub fn argument_crossing(" + queries,
         "    in lists: ChunkSeq[ListRef], in requirements: fn(FnNode, u32) -> u64,",
+        "    in head_name: fn(u32) -> u32, in beyond_shape: fn(u32, u64) -> u64,",
+        "    in is_self_name: fn(u32) -> bool, in receiver_bounds: fn(u32, u32) -> u64,",
         "    in has_ffi_effect: fn(u32) -> bool, in read: fn(u32) -> ExprNode,",
-        "    inout s: Option[GateDiagnostic], self_arg: bool, f: FnNode, p: ParamNode,",
+        "    inout s: Option[GateDiagnostic], self_arg: bool, adopted: bool, id: u32, f: FnNode, p: ParamNode,",
         "    v: Value, pass: u8, e: ExprNode, arg_expr: u32,",
         ") {", body, "}",
     ])
@@ -7284,7 +7295,7 @@ def _operand_wiring(table, body):
     encode = _planned_inst(table)
     _require(_resume_part(table, "const INST_PLANNED:", ";") == _resume_part(body, "const INST_PLANNED:", ";"),
              "Planner and emitter disagree on INST_PLANNED")
-    _require("""if select_planned_binary(planned, l0, inout kind) {
+    _require("""if !wide_amount && select_planned_binary(planned, l0, inout kind) {
             return true;
         }""" in arm and
              "let location = source_location(i.s0, i.s1);" in encode and
@@ -23648,18 +23659,18 @@ _DEPENDENCIES = {
         _MODAL_CROSSING + "first_error": ["Vesper.fail", "Vesper.reject_gate", _MODAL_CROSSING + "record"],
         _MODAL_CROSSING + "contended_exact": ["Vesper.definitely_contended", _MODAL_CROSSING + "contended", _MODAL + "layout"],
         _MODAL_CROSSING + "mode_exact": [
-            "Vesper.$block_argument_crossing_24", _MODAL_CROSSING + "contended_exact", _MODAL_CROSSING + "first_error",
+            "Vesper.$block_argument_crossing_33", _MODAL_CROSSING + "contended_exact", _MODAL_CROSSING + "first_error",
             _MODAL_CROSSING + "exclusive", "Vesper.call_conflict",
         ],
         _MODAL_CROSSING + "diagnostic_exact": [
-            "Vesper.$block_argument_crossing_15", _MODAL_CROSSING + "mode_exact", _MODAL_CROSSING + "first_error",
+            "Vesper.$block_argument_crossing_24", _MODAL_CROSSING + "mode_exact", _MODAL_CROSSING + "first_error",
         ],
         _MODAL_CROSSING + "order_exact": [
-            "Vesper.$block_argument_crossing_12", _MODAL_CROSSING + "diagnostic_exact",
+            "Vesper.$block_argument_crossing_21", _MODAL_CROSSING + "diagnostic_exact",
             _MODAL_CROSSING + "foreignOrder", "Vesper.loses_order",
         ],
         _MODAL_CROSSING + "required_exact": [
-            "Vesper.$block_argument_crossing_6", _MODAL_CROSSING + "order_exact", _GRAPH_RUN + "actual_layout",
+            "Vesper.$block_argument_crossing_15", _MODAL_CROSSING + "order_exact", _GRAPH_RUN + "actual_layout",
         ],
         _MODAL_CROSSING + "check_exact": [
             "Vesper.argument_crossing", _MODAL_CROSSING + "required_exact", _MODAL_CROSSING + "demand",

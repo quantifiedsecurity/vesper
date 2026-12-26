@@ -127,6 +127,7 @@ use self::lower::{
     unit,
     w,
 };
+use self::try_option::VIEW_METHOD;
 
 const GENERATOR_LOCAL_PREFIX: Str = "$generator_local_";
 const GENERATOR_OPERAND_PREFIX: Str = "$generator_operand_";
@@ -919,6 +920,8 @@ fn plan_branch_indexed_loop(
     in controls: ChunkSeq[u32],
     inout steps: ChunkSeq[GeneratorStep],
 ) -> Option[u64] {
+    let mut node = node;
+    node.b = branch_viewed_sequence(inout l, node.b, context);
     let source = ex(in l, node.b);
     let mut source_type = branch_initializer_type(inout l, node.b, context);
     if source_type == none() && source.kind == EX_NAME {
@@ -1403,7 +1406,14 @@ fn plan_branch_match(
 ) -> Option[u64] {
     let at = w(node.start);
     // Keep the source arm list for the slot planner. Emission uses only the targets.
-    if branch_control(in l, node.a, Option::None, in controls) {
+    // A call result the arms move out of is bound to a slot first: they bind out
+    // of its storage, and the slot planner reads its type from that binding.
+    let mut held = branch_control(in l, node.a, Option::None, in controls);
+    if !held && ex(in l, node.a).kind == EX_CALL {
+        let ty = branch_initializer_type(inout l, node.a, context);
+        held = ty != none() && !generator_copy_capture(in l.ast, context.generics, ty);
+    }
+    if held {
         let ty = branch_initializer_type(inout l, node.a, context);
         if ty == none() {
             return Option::None;
@@ -2136,6 +2146,29 @@ fn plan_branch_index(
     plan_branch_initializer(inout l, saved_base, after, context, targets, in controls, inout steps)
 }
 
+// `for x in v.as_slice()` over a sequence local `v` reads `v`'s own elements,
+// so the loop iterates `v` and saves no view across a suspension.
+fn branch_viewed_sequence(inout l: L, id: u32, context: BranchContext) -> u32 {
+    let node = ex(in l, id);
+    if node.kind != EX_CALL || list_len(in l.ast, node.b) != 0 || list_len(in l.ast, node.c) != 0 {
+        return id;
+    }
+    let callee = ex(in l, node.a);
+    if callee.kind != EX_FIELD || !l.ast.names.symbol_eq(symbol_from_id(callee.b), in VIEW_METHOD) {
+        return id;
+    }
+    let base = ex(in l, callee.a);
+    if base.kind != EX_NAME || branch_visible_declaration(in l, base, context).is_none() {
+        return id;
+    }
+    let ty = branch_initializer_type(inout l, callee.a, context);
+    if generator_sequence_type(in l.ast, ty) {
+        callee.a
+    } else {
+        id
+    }
+}
+
 fn branch_array_source(in l: L, base: ExprNode, context: BranchContext) -> bool {
     if base.kind == EX_NAME {
         if let Option::Some((declaration, _)) = branch_visible_declaration(in l, base, context) {
@@ -2255,6 +2288,20 @@ fn branch_initializer_type(inout l: L, id: u32, context: BranchContext) -> u32 {
     }
     if value.kind == EX_CALL {
         let callee = ex(in l, value.a);
+        if callee.kind == EX_FIELD {
+            let receiver = branch_initializer_type(
+                inout l,
+                branch_receiver(in l, callee.a),
+                context,
+            );
+            let mut method = String::new();
+            if receiver == none()
+                || !l.ast.names.resolve_into(symbol_from_id(callee.b), inout method)
+            {
+                return none();
+            }
+            return generator_method_result(inout l, receiver, in method.as_str());
+        }
         if callee.kind == EX_NAME
             && !branch_pattern_binds(in l, callee.a, context)
             && branch_parameter(in l, callee.a, context).is_none()
@@ -2752,10 +2799,14 @@ pub fn plan_branch_locals(
                 } else {
                     stmt.ty
                 };
-                let ty = if (pattern.kind == PAT_TUPLE || value.kind == EX_CALL)
-                    && type_at(in l.ast, ty).kind == INFERRED_TYPE
-                {
-                    branch_initializer_type(inout l, stmt.value, context)
+                let ty = if type_at(in l.ast, ty).kind == INFERRED_TYPE {
+                    let inferred = branch_initializer_type(inout l, stmt.value, context);
+                    // A call or a destructured value has no type to fall back on.
+                    if inferred != none() || pattern.kind == PAT_TUPLE || value.kind == EX_CALL {
+                        inferred
+                    } else {
+                        ty
+                    }
                 } else {
                     ty
                 };
@@ -3425,6 +3476,17 @@ fn add_branch_arm_local(
     true
 }
 
+// The place a method call's receiver `id` names, under an `inout` marker.
+fn branch_receiver(in l: L, id: u32) -> u32 {
+    let receiver = ex(in l, id);
+    let marker = receiver_marker(EXPLICIT_PASS_BASE +% TyPass::Inout);
+    if receiver.kind == EX_UNARY && l.ast.names.symbol_eq(symbol_from_id(receiver.a), in marker) {
+        receiver.b
+    } else {
+        id
+    }
+}
+
 fn branch_match_type(
     inout l: L,
     params: u32,
@@ -3439,15 +3501,7 @@ fn branch_match_type(
     if value.kind == EX_CALL {
         let callee = ex(in l, value.a);
         if callee.kind == EX_FIELD {
-            let receiver = ex(in l, callee.a);
-            let marker = receiver_marker(EXPLICIT_PASS_BASE +% TyPass::Inout);
-            let place = if receiver.kind == EX_UNARY
-                && l.ast.names.symbol_eq(symbol_from_id(receiver.a), in marker)
-            {
-                receiver.b
-            } else {
-                callee.a
-            };
+            let place = branch_receiver(in l, callee.a);
             let ty = branch_match_type(inout l, params, place, in locals);
             let mut method = String::new();
             if l.ast.names.resolve_into(symbol_from_id(callee.b), inout method) {
@@ -3616,6 +3670,12 @@ fn branch_scoped_reads(
     true
 }
 
+// Whether `pattern` binds `name` again, so the reads under it are of the new
+// binding.
+fn branch_rebinds(in l: L, pattern: u32, name: u32) -> bool {
+    name != none() && binding_matches(in l.ast, pattern, name, true)
+}
+
 fn branch_local_reads(
     in l: L,
     id: u32,
@@ -3631,7 +3691,11 @@ fn branch_local_reads(
         EX_RETURN => node.a == none(),
         EX_BREAK => node.a == none(),
         EX_CONTINUE | EX_LITERAL => true,
-        EX_LOOP => node.d != none() && branch_local_reads(in l, node.a, name, allowed, inout uses),
+        EX_LOOP => branch_local_reads(in l, node.a, name, allowed, inout uses),
+        EX_FOR =>
+            branch_local_reads(in l, node.b, name, allowed, inout uses)
+                && (branch_rebinds(in l, node.a, name)
+                    || branch_local_reads(in l, node.c, name, allowed, inout uses)),
         EX_NAME => {
             if name == none() || node.a != name {
                 return true;
@@ -3666,10 +3730,16 @@ fn branch_local_reads(
                 let pattern = pat_at(in l.ast, statement.pat);
                 let poll = statement.kind == STMT_LET
                     && branch_binding_order(in l, pattern.a) == BranchBindingOrder::ArrayPoll;
-                if (statement.kind != STMT_EXPR && !poll)
+                if (statement.kind != STMT_EXPR && statement.kind != STMT_LET)
                     || !branch_local_reads(in l, statement.value, name, allowed, inout uses)
                 {
                     return false;
+                }
+                if statement.kind == STMT_LET
+                    && !poll
+                    && branch_rebinds(in l, statement.pat, name)
+                {
+                    return true;
                 }
             }
             branch_local_reads(in l, node.b, name, allowed, inout uses)
@@ -3689,7 +3759,7 @@ fn branch_local_reads(
             true
         },
         EX_FIELD | EX_TRY => branch_local_reads(in l, node.a, name, allowed, inout uses),
-        EX_INDEX =>
+        EX_INDEX | EX_RANGE =>
             branch_local_reads(in l, node.a, name, allowed, inout uses)
                 && branch_local_reads(in l, node.b, name, allowed, inout uses),
         EX_MATCH => {
@@ -3698,9 +3768,8 @@ fn branch_local_reads(
             }
             for i in 0..(list_len(in l.ast, node.b) / GENERATOR_MATCH_ARM_WORDS) {
                 let at = i *% GENERATOR_MATCH_ARM_WORDS;
-                if (node.d == none()
-                    && binding_matches(in l.ast, list_at(in l.ast, node.b, at), none(), false))
-                    || !branch_local_reads(
+                if !(node.d == none() && branch_rebinds(in l, list_at(in l.ast, node.b, at), name))
+                    && !branch_local_reads(
                         in l,
                         list_at(in l.ast, node.b, inc(at)),
                         name,

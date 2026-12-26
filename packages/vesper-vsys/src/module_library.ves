@@ -1466,14 +1466,18 @@ fn slice_total(in ir: SysModuleIr, fun: SysFun, index: u64) -> u64 {
 }
 
 fn contract_mountable(in ir: SysModuleIr, fun: SysFun) -> bool {
-    // An error contract's wrapper converts neither a `c_bool32` nor a
-    // `Validated` result.
+    // An error contract's wrapper converts no `c_bool32`, and cannot drop the
+    // resource a `Validated` or `AssumeValid` result of one holds when the call
+    // fails. A `Validated` value is checked before the contract, which
+    // therefore cannot read it.
     if fun.contract != SysErrorContract::YeTotal {
         match result_type(in ir, fun.result) {
+            Spelled::SpValidBool | Spelled::SpValidRefined(_) | Spelled::SpValidEnum(_) =>
+                if reads_result(in ir, fun.when)
+            {
+                return false;
+            },
             Spelled::SpCBool
-            | Spelled::SpValidBool
-            | Spelled::SpValidRefined(_)
-            | Spelled::SpValidEnum(_)
             | Spelled::SpValidHandle(_)
             | Spelled::SpAssumedHandle(_)
             | Spelled::SpAssumedFnptr(_) => return false,
@@ -4111,16 +4115,23 @@ fn put_flags_value(
 }
 
 // The variant of the module's `enum` for the one the library validated.
+// `held` reads the library's result from the local that holds it, not from the
+// call itself.
 fn put_enum_match(
     inout text_out: ChunkSeq[u8],
     in ir: SysModuleIr,
     fun: SysFun,
     item: u64,
+    held: bool,
     in module: Slice[u8],
 ) {
     let declaration = enum_at(in ir, item);
     put(inout text_out, "match ");
-    put_call(inout text_out, in ir, fun, in module);
+    if held {
+        put(inout text_out, RESULT_LOCAL);
+    } else {
+        put_call(inout text_out, in ir, fun, in module);
+    }
     put(inout text_out, " {\n        Result::Ok(word) => Result::Ok(match word {\n");
     for i in 0..declaration.variants.count {
         let variant = variant_at(in ir, declaration.variants.start +% i);
@@ -4161,7 +4172,8 @@ fn put_total_body(
     }
     match to {
         Spelled::SpFlags(item) => put_flags_value(inout text_out, in ir, fun, item, in module),
-        Spelled::SpValidEnum(item) => put_enum_match(inout text_out, in ir, fun, item, in module),
+        Spelled::SpValidEnum(item) =>
+            put_enum_match(inout text_out, in ir, fun, item, false, in module),
         Spelled::SpCBool => {
             put_call(inout text_out, in ir, fun, in module);
             put(inout text_out, " != 0");
@@ -4299,6 +4311,8 @@ fn put_checked_body(
     put(inout text_out, " })\n    } else {\n        Result::Ok(");
     match ok_type(in ir, fun) {
         Spelled::SpUnit => put(inout text_out, "()"),
+        Spelled::SpValidEnum(item) =>
+            put_enum_match(inout text_out, in ir, fun, item, true, in module),
         Spelled::SpFlags(item) => {
             put_name(inout text_out, in ir, enum_at(in ir, item).name);
             put(inout text_out, " { bits: ");

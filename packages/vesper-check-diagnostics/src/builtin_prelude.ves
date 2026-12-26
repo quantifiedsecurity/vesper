@@ -297,33 +297,42 @@ fn trait_text(which: u64) -> Str {
     }
 }
 
-// `BUILTIN_NAMES`: the traits and `Ordering`.
-fn builtin_name(in a: Ast, sym: u32) -> bool {
-    trait_index(in a, sym) != NO_TRAIT || name_is(in a, sym, "Ordering")
+// Whether the trait `which` (`TRAITS`) is one of the names in `own`.
+fn owns_trait(own: CoreTraitScope, which: u64) -> bool {
+    (own.eq && which == TRAIT_EQ)
+        || (own.ord && which == TRAIT_ORD)
+        || (own.hash && which == TRAIT_HASH)
 }
 
-// A trait reference with no package that names a builtin trait.
-fn names_builtin_trait(in a: Ast, id: u32) -> bool {
+fn owns_any(own: CoreTraitScope) -> bool {
+    own.eq || own.ord || own.hash || own.ordering
+}
+
+// A trait reference with no package that names a builtin trait the module
+// does not declare.
+fn names_builtin_trait(in a: Ast, own: CoreTraitScope, id: u32) -> bool {
     let r = trait_ref_at(in a, id);
-    r.package == none() && trait_index(in a, r.name) != NO_TRAIT
+    let which = trait_index(in a, r.name);
+    r.package == none() && which != NO_TRAIT && !owns_trait(own, which)
 }
 
 // ---------------------------------------------------------------- wanted
 
-// A name `builtin_traits::wanted`'s text scan would find in the items: the
-// type `Ordering`, or a path under one of the traits (`Ord::cmp`). Names and
-// decoded string literals are interned alike, as the scan reads both.
-fn names_hold_builtin(in a: Ast) -> bool {
+// A name `builtin_traits::wanted`'s text scan would find in the items, for a
+// built-in the module does not declare: the type `Ordering`, or a path under
+// one of the traits (`Ord::cmp`). Names and decoded string literals are
+// interned alike, as the scan reads both.
+fn names_hold_builtin(in a: Ast, own: CoreTraitScope) -> bool {
     for i in 0..a.names.len() {
         let sym = wrapping_u32(i);
-        if name_is(in a, sym, "Ordering") {
+        if !own.ordering && name_is(in a, sym, "Ordering") {
             return true;
         }
         let text = name_text(in a, sym);
         let b = text.as_bytes();
-        if starts_with_text(in b, "Eq::")
-            || starts_with_text(in b, "Ord::")
-            || starts_with_text(in b, "Hash::")
+        if (!own.eq && starts_with_text(in b, "Eq::"))
+            || (!own.ord && starts_with_text(in b, "Ord::"))
+            || (!own.hash && starts_with_text(in b, "Hash::"))
         {
             return true;
         }
@@ -344,16 +353,25 @@ fn starts_with_text(in hay: Slice[u8], in prefix: Str) -> bool {
     true
 }
 
-// Whether the module declares a builtin name itself.
-fn declares_builtin(in a: Ast) -> bool {
+fn note_declared(in a: Ast, sym: u32, inout scope.{eq, ord, hash, ordering}: CoreTraitScope) {
+    let which = trait_index(in a, sym);
+    scope.eq = scope.eq || which == TRAIT_EQ;
+    scope.ord = scope.ord || which == TRAIT_ORD;
+    scope.hash = scope.hash || which == TRAIT_HASH;
+    scope.ordering = scope.ordering || name_is(in a, sym, "Ordering");
+}
+
+// The builtin names the module declares itself, which mean its own items.
+fn declared_scope(in a: Ast) -> CoreTraitScope {
+    let mut scope = core_trait_scope();
     for i in 0..a.m_items.len() {
         let it = item_at(in a, i);
         if it.kind == I_ADT {
             let adt = adt_at(in a, it.node);
             // A generated declaration (an imported `.vsys` handle, span 0..0)
             // does not shadow a builtin.
-            if builtin_name(in a, adt.name) && !(adt.start == 0 && adt.end == 0) {
-                return true;
+            if !(adt.start == 0 && adt.end == 0) {
+                note_declared(in a, adt.name, inout scope);
             }
         }
         if it.kind == I_TRAIT {
@@ -369,9 +387,7 @@ fn declares_builtin(in a: Ast) -> bool {
                     end: 0,
                 },
             );
-            if builtin_name(in a, t.name) {
-                return true;
-            }
+            note_declared(in a, t.name, inout scope);
         }
         if it.kind == I_EFFECT {
             let e = a.effect_decls.get_or(
@@ -385,18 +401,16 @@ fn declares_builtin(in a: Ast) -> bool {
                     end: 0,
                 },
             );
-            if builtin_name(in a, e.name) {
-                return true;
-            }
+            note_declared(in a, e.name, inout scope);
         }
         if it.kind == I_CONFORMANCE {
             let c = conf_at(in a, it.node);
-            if c.model != none() && builtin_name(in a, c.model) {
-                return true;
+            if c.model != none() {
+                note_declared(in a, c.model, inout scope);
             }
         }
     }
-    false
+    scope
 }
 
 fn derive_scope(in a: Ast) -> CoreTraitScope {
@@ -416,30 +430,34 @@ fn derive_scope(in a: Ast) -> CoreTraitScope {
     scope
 }
 
-// An attribute has a definition-site binding. A user-written reference
-// to a shadowed trait still resolves at its lexical use site.
-fn wanted(in a: Ast) -> bool {
-    if declares_builtin(in a) {
-        let scope = derive_scope(in a);
-        if scope.eq || scope.ord || scope.hash {
-            for i in 0..a.m_items.len() {
-                let it = item_at(in a, i);
-                if it.kind == I_CONFORMANCE {
-                    let c = conf_at(in a, it.node);
-                    if is_request(in a, c) && c.start == trait_ref_at(in a, c.trait_ref).start {
-                        return true;
-                    }
-                }
+// Whether an item of the module is a `@derive` request.
+fn derives(in a: Ast) -> bool {
+    for i in 0..a.m_items.len() {
+        let it = item_at(in a, i);
+        if it.kind == I_CONFORMANCE {
+            let c = conf_at(in a, it.node);
+            if is_request(in a, c) && c.start == trait_ref_at(in a, c.trait_ref).start {
+                return true;
             }
         }
-        return false;
+    }
+    false
+}
+
+// An attribute has a definition-site binding, so a derive asks for the
+// prelude whatever the module declares. A user-written reference to a name the
+// module declares resolves at its lexical use site and asks for nothing.
+fn wanted(in a: Ast) -> bool {
+    let own = declared_scope(in a);
+    if owns_any(own) && derives(in a) {
+        return true;
     }
     for i in 0..a.m_bounds.len() {
         let b = a.bounds.get_or(
             idx_from_raw[BoundNode](word32(in a.m_bounds, i)),
             BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
         );
-        if names_builtin_trait(in a, b.trait_ref) {
+        if names_builtin_trait(in a, own, b.trait_ref) {
             return true;
         }
     }
@@ -449,16 +467,17 @@ fn wanted(in a: Ast) -> bool {
             continue;
         }
         let c = conf_at(in a, it.node);
-        if names_builtin_trait(in a, c.trait_ref) {
+        if names_builtin_trait(in a, own, c.trait_ref) {
             return true;
         }
         for j in 0..list_len(in a, c.wheres) {
-            if names_builtin_trait(in a, where_at(in a, list_at(in a, c.wheres, j)).trait_ref) {
+            let clause = where_at(in a, list_at(in a, c.wheres, j));
+            if names_builtin_trait(in a, own, clause.trait_ref) {
                 return true;
             }
         }
     }
-    names_hold_builtin(in a)
+    names_hold_builtin(in a, own)
 }
 
 // ---------------------------------------------------------------- property
@@ -1686,7 +1705,7 @@ fn put_derived(inout text: String, in a: Ast, d: Derived) {
         // `match Ord::cmp(l, r) { Equal => <rest>, unequal => unequal }`, the
         // last field alone.
         if count == 0 {
-            text.push_str(in "Equal");
+            text.push_str(in "Ordering::Equal");
         }
         for i in 0..count {
             let f = field_at(in a, list_at(in a, fields, i)).name;
@@ -1699,7 +1718,7 @@ fn put_derived(inout text: String, in a: Ast, d: Derived) {
             put_access(inout text, in a, "other", f);
             text.push_str(in ")");
             if (i +% 1) != count {
-                text.push_str(in " { Equal => ");
+                text.push_str(in " { Ordering::Equal => ");
             }
         }
         for _ in 1..count {
@@ -1741,8 +1760,10 @@ fn derived_items(
         spans.push(d.start);
         spans.push(d.end);
     }
-    let mut scope = derive_scope(in a);
-    if !scope.eq && !scope.ord && !scope.hash {
+    // The prelude shares the module's one namespace, so it spells the names
+    // the module declares privately.
+    let mut scope = declared_scope(in a);
+    if !owns_any(scope) {
         return tail;
     }
     scope.suffix = core_trait_suffix(in source.as_bytes(), 0);

@@ -17,12 +17,12 @@ use self::gate_diagnostic::GateReason;
 use self::index_binders::{generic_name, index_type};
 use self::index_terms::valid_index;
 use self::modal_flow::visit;
-use self::modal_graph::facts;
+use self::modal_graph::{facts, nominal};
 use self::modal_patterns::field_type;
 use self::modal_projection::place;
 use self::modal_rows::method_row;
 use self::modal_state::{Flow, Value, fail, find_local, plain};
-use self::modal_types::{abstract_bits, conflict};
+use self::modal_types::{abstract_bits, conflict, defaults, mentions};
 use self::modes_4axis::{bound, symbol};
 use self::unknown_types::fn_node;
 
@@ -65,15 +65,74 @@ pub fn bound_fn(in a: Ast, id: u32) -> FnNode {
     if owner == none() {
         return f;
     }
+    f.name = method_symbol(in a, owner, f.name);
+    f
+}
+
+// Function `id` as a call sees it. A method without its own parameters is
+// generic in its `impl`'s, under that `impl`'s bounds. Its own body reads
+// them as concrete, which `bound_fn` keeps.
+pub fn callee_fn(in a: Ast, id: u32) -> FnNode {
+    let mut f = bound_fn(in a, id);
+    if id == none() || list_len(in a, f.generics) != 0 {
+        return f;
+    }
+    let (ty, generics) = enclosing_impl(in a, id);
+    if ty == none() || list_len(in a, generics) == 0 {
+        return f;
+    }
+    f.generics = generics;
+    let owner = type_name(in a, ty);
+    if owner != none() {
+        f.name = method_symbol(in a, owner, f.name);
+    }
+    f
+}
+
+// The symbol `Type::method`, or `method` where nothing is recorded under it.
+fn method_symbol(in a: Ast, owner: u32, method: u32) -> u32 {
     let mut path = name_text(in a, owner);
     path.push_str(in PATH_SEPARATOR);
-    let method_name = name_text(in a, f.name);
+    let method_name = name_text(in a, method);
     path.push_str(in method_name.as_str());
     let qualified = symbol(in a, path.as_str());
     if qualified != none() {
-        f.name = qualified;
+        qualified
+    } else {
+        method
     }
-    f
+}
+
+// Whether a parameter named `name` is a method's receiver, however the call
+// passes it.
+pub fn is_self_name(in a: Ast, name: u32) -> bool {
+    name != none() && name == symbol(in a, SELF_NAME)
+}
+
+// What `impl`'s bounds demand of a receiver of method `id`, recorded against
+// `name`: the receiver is an instance of the `impl`'s type, so it meets the
+// bound of every parameter that type names, as an argument of that type would.
+pub fn receiver_bounds(in a: Ast, in g: ChunkSeq[u64], id: u32, name: u32) -> u64 {
+    let (ty, generics) = enclosing_impl(in a, id);
+    let mut need: u64 = 0;
+    if ty == none() {
+        return need;
+    }
+    for i in 0..list_len(in a, generics) {
+        let param = generic_name(in a, generics, i);
+        if index_type(in a, name, param) == none() && mentions(in a, ty, param) {
+            need = need | bound(in a, name, param);
+        }
+    }
+    beyond_shape(in a, in g, type_name(in a, ty), need)
+}
+
+// What of `need` the type `owner` leaves to its arguments. A type that is
+// pinned, contended or `lifo` by its declaration or its fields is so at every
+// instance, so a parameter's bound asks nothing on that axis of the whole value.
+pub fn beyond_shape(in a: Ast, in g: ChunkSeq[u64], owner: u32, need: u64) -> u64 {
+    let fixed = defaults(0) ^ defaults(nominal(in a, in g, owner));
+    need ^ (need & fixed)
 }
 
 // The method a path call `Type::method(..)` names. The call's name is one
@@ -102,6 +161,20 @@ fn associated(in a: Ast, name: u32) -> u32 {
         return none();
     }
     method(in a, owner, short)
+}
+
+// The type and parameters of the `impl` that declares function `id`.
+fn enclosing_impl(in a: Ast, id: u32) -> (u32, u32) {
+    for i in 0..a.impls.len() {
+        if let Option::Some(item) = a.impls.at(i) {
+            for j in 0..list_len(in a, item.methods) {
+                if list_at(in a, item.methods, j) == id {
+                    return (item.ty, item.generics);
+                }
+            }
+        }
+    }
+    (none(), 0)
 }
 
 // The type named by the `impl` that declares function `id`: an untyped

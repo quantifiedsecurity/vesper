@@ -52,6 +52,7 @@ use super::body::{
     STRING_SLOT_TREE_WORDS,
     WRITE_VALUE,
     closure_captured_in,
+    dyn_methods,
     function_effects,
     grow_set,
     inline_callee_in,
@@ -803,6 +804,27 @@ impl Gen {
             return n;
         }
         if callee == NONE64 && depth < INLINE_DEPTH {
+            // The methods a call of a vtable stub expands, each after a call
+            // slot of its own.
+            let methods = dyn_methods(
+                in self.program,
+                in self.ctx.names,
+                in self.inline_by_name,
+                x,
+            );
+            if !methods.is_empty() {
+                let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+                let mut n: u64 = 0;
+                for k in 0..methods.len() {
+                    let count = self.graph_call_count_at(
+                        u64_at(in methods, k),
+                        inc(depth),
+                        in none,
+                    );
+                    n = add(n, inc(count));
+                }
+                return n;
+            }
             let targets = record_closures(
                 in self.program,
                 in self.inline_by_name,
@@ -3582,6 +3604,31 @@ fn inline_call_insts(
         return;
     }
     if callee == NONE64 {
+        // A call of a vtable stub lists each method it expands (`site` is the
+        // call), then that method's calls.
+        let methods = dyn_methods(in program, in ctx.names, in inline, x);
+        for k in 0..methods.len() {
+            let method = u64_at(in methods, k);
+            let at = r#out.len() / NESTED_SITE_WORDS;
+            r#out.push(x);
+            r#out.push(inc(widen_u64(program.function(method).name)));
+            r#out.push(0);
+            r#out.push(site);
+            let none: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            graph_call_insts(
+                in program,
+                in ctx,
+                assign,
+                in handlers,
+                in inline,
+                in fns,
+                method,
+                inc(depth),
+                in none,
+                inc(at),
+                inout r#out,
+            );
+        }
         // A closure a call passes on as a record runs its graph from there.
         let targets = record_closures(in program, in inline, in fns, fi, in env, x);
         for k in 0..targets.len() {

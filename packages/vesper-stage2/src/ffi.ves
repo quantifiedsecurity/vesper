@@ -461,6 +461,7 @@ fn push_adt(
                 name: d.fnames.try_get(fi).unwrap_or(0),
                 ty: d.ftys.try_get(fi).unwrap_or(0),
                 modality: FIELD_INHERITS_MODE,
+                temperature: 0,
             });
         }
         world.variants.push(Variant {
@@ -675,7 +676,8 @@ fn add_pinned(
     let ga = n32(cp.world.generics.len());
     cp.world.generics.push(Generic { name: t_gen, bound: MODE_LINEAR, row: false });
     let fa = n32(cp.world.fields.len());
-    cp.world.fields.push(Field { name: data, ty: seq, modality: FIELD_INHERITS_MODE });
+    cp.world.fields
+        .push(Field { name: data, ty: seq, modality: FIELD_INHERITS_MODE, temperature: 0 });
     let va = n32(cp.world.variants.len());
     cp.world.variants.push(Variant { name, fa, fc: 1, named: true });
     let idx = n32(cp.world.adts.len());
@@ -809,29 +811,29 @@ fn const_function_sym(in st: S, lib_name: u32, const_name: u32, inout names: Nam
     names.intern(in b.as_slice())
 }
 
-// The constant row of library `li` named `name`, or NONE64.
-fn const_named(in f: Foreign, in names: Names, li: u64, name: u32) -> u64 {
+// The constant row of library `li` named `name`.
+fn const_named(in f: Foreign, in names: Names, li: u64, name: u32) -> Option[u64] {
     let lib = f.st.lib(li);
     for i in 0..lib.const_count {
         let ci = lib.const_start +% i;
         let b = sym_bytes(in f.st, f.st.const_row(ci).name);
         if names_eq(in names, name, in b.as_slice()) {
-            return ci;
+            return Option::Some(ci);
         }
     }
-    NONE64
+    Option::None
 }
 
 // The library a path's left side names: `Lib`, or `Ffi$Lib` (the IR
-// AST's spelling of the std libraries' paths), or NONE64.
-fn path_lib(in f: Foreign, inout names: Names, left: u32) -> u64 {
-    let li = lib_named(in f, in names, left);
-    if li != NONE64 {
-        return li;
+// AST's spelling of the std libraries' paths).
+fn path_lib(in f: Foreign, inout names: Names, left: u32) -> Option[u64] {
+    let direct = lib_named(in f, in names, left);
+    if direct.is_some() {
+        return direct;
     }
     let prefix = EFFECT_PREFIX.as_bytes();
     if !names.has_prefix(left, in prefix) {
-        return NONE64;
+        return Option::None;
     }
     let mut rest = ChunkSeq::new[u8]();
     for i in prefix.len()..names.size(left) {
@@ -866,14 +868,12 @@ pub fn define_foreign_consts(inout a: Ast, inout names: Names, in f: Foreign) {
             Option::Some(p) => p,
             Option::None => continue,
         };
-        let li = path_lib(in f, inout names, lib_sym);
-        if li == NONE64 {
+        let Option::Some(li) = path_lib(in f, inout names, lib_sym) else {
             continue;
-        }
-        let ci = const_named(in f, in names, li, const_sym);
-        if ci == NONE64 {
+        };
+        let Option::Some(ci) = const_named(in f, in names, li, const_sym) else {
             continue;
-        }
+        };
         let fname = const_function_sym(
             in f.st,
             f.st.lib(li).name,
@@ -995,16 +995,16 @@ fn define_pinned_address(inout a: Ast, inout names: Names, inout next_span: u64)
     }
 }
 
-// The library row named `name`, or NONE64.
-fn lib_named(in f: Foreign, in names: Names, name: u32) -> u64 {
+// The library row named `name`.
+fn lib_named(in f: Foreign, in names: Names, name: u32) -> Option[u64] {
     for k in 0..f.order.len() {
         let li = u64_at(in f.order, k);
         let b = sym_bytes(in f.st, f.st.lib(li).name);
         if names_eq(in names, name, in b.as_slice()) {
-            return li;
+            return Option::Some(li);
         }
     }
-    NONE64
+    Option::None
 }
 
 fn names_eq(in names: Names, sym: u32, in b: Slice[u8]) -> bool {
@@ -1019,17 +1019,17 @@ fn names_eq(in names: Names, sym: u32, in b: Slice[u8]) -> bool {
     true
 }
 
-// The function row of library `li` named `name`, or NONE64.
-fn fun_named(in f: Foreign, in names: Names, li: u64, name: u32) -> u64 {
+// The function row of library `li` named `name`.
+fn fun_named(in f: Foreign, in names: Names, li: u64, name: u32) -> Option[u64] {
     let lib = f.st.lib(li);
     for i in 0..lib.fun_count {
         let fi = lib.fun_start +% i;
         let b = sym_bytes(in f.st, f.st.fun(fi).sym);
         if names_eq(in names, name, in b.as_slice()) {
-            return fi;
+            return Option::Some(fi);
         }
     }
-    NONE64
+    Option::None
 }
 
 // `name` split at its last `::` into (library, function), or None.
@@ -1090,8 +1090,10 @@ pub fn rename_foreign_calls(inout a: Ast, inout names: Names, in f: Foreign) {
             Option::Some(p) => p,
             Option::None => continue,
         };
-        let li = lib_named(in f, in names, lib_sym);
-        if li == NONE64 || fun_named(in f, in names, li, fn_sym) == NONE64 {
+        let Option::Some(li) = lib_named(in f, in names, lib_sym) else {
+            continue;
+        };
+        if fun_named(in f, in names, li, fn_sym).is_none() {
             continue;
         }
         let ename = effect_sym(in f.st, f.st.lib(li).name, inout names);
@@ -1251,14 +1253,12 @@ pub fn close_foreign_ops(
             Option::Some(p) => p,
             Option::None => continue,
         };
-        let li = lib_of_effect(in f, inout names, eff);
-        if li == NONE64 {
+        let Option::Some(li) = lib_of_effect(in f, inout names, eff) else {
             continue;
-        }
-        let fi = fun_named(in f, in names, li, fn_sym);
-        if fi == NONE64 {
+        };
+        let Option::Some(fi) = fun_named(in f, in names, li, fn_sym) else {
             continue;
-        }
+        };
         let sh = f.st.sh(fi);
         if !sh.ok {
             continue;
@@ -1480,28 +1480,28 @@ fn sort_uses(in uses: Slice[Use], inout xs: ChunkSeq[u64]) {
     }
 }
 
-fn lib_of_effect(in f: Foreign, inout names: Names, eff: u32) -> u64 {
+fn lib_of_effect(in f: Foreign, inout names: Names, eff: u32) -> Option[u64] {
     for k in 0..f.order.len() {
         let li = u64_at(in f.order, k);
         if effect_sym(in f.st, f.st.lib(li).name, inout names) == eff {
-            return li;
+            return Option::Some(li);
         }
     }
-    NONE64
+    Option::None
 }
 
 // Imports::for_host_calls selects every library used before optimization
 // and every other direct declaration of a symbol the program calls.
 // Descriptor symbols are interned in one table shared by the libraries.
-fn direct_symbol(in f: Foreign, fi: u64) -> u32 {
+fn direct_symbol(in f: Foreign, fi: u64) -> Option[u32] {
     let fun = f.st.fun(fi);
     if fun.indirect {
-        return NONE32;
+        return Option::None;
     }
     if fun.link == NONE32 {
-        fun.sym
+        Option::Some(fun.sym)
     } else {
-        fun.link
+        Option::Some(fun.link)
     }
 }
 
@@ -1527,8 +1527,7 @@ fn host_libraries(in f: Foreign, in used: Slice[bool], inout selected: ChunkSeq[
             if needed {
                 break;
             }
-            let sym = direct_symbol(in f, lib.fun_start +% j);
-            if sym != NONE32 {
+            if let Option::Some(sym) = direct_symbol(in f, lib.fun_start +% j) {
                 needed = used.try_get(f.order.len() +% w(sym)).unwrap_or(false);
             }
         }
@@ -1540,13 +1539,11 @@ fn host_libraries(in f: Foreign, in used: Slice[bool], inout selected: ChunkSeq[
 
 // Library flags come first. The remaining flags index interned direct symbols.
 fn mark_host_symbol(inout used: ChunkSeq[bool], libraries: u64, symbol: u32) {
-    if symbol != NONE32 {
-        let slot = libraries +% w(symbol);
-        if slot >= used.len() {
-            used.resize(slot +% 1, false);
-        }
-        let _ = used.try_set(slot, true);
+    let slot = libraries +% w(symbol);
+    if slot >= used.len() {
+        used.resize(slot +% 1, false);
     }
+    let _ = used.try_set(slot, true);
 }
 
 test {
@@ -1585,16 +1582,17 @@ test {
         let mut names = @vesper/check-data::names::names_new();
         let op = names.intern(in "tick$2_s".as_bytes());
         let base = operation_base(inout names, op);
-        let fi = fun_named(in f, in names, 0, base);
-        if fi == NONE64 {
+        let Option::Some(fi) = fun_named(in f, in names, 0, base) else {
             return false;
-        }
+        };
         let mut used = ChunkSeq::new[bool]();
         used.push(true);
         used.push(false);
         used.push(false);
 
-        mark_host_symbol(inout used, f.order.len(), direct_symbol(in f, fi));
+        if let Option::Some(symbol) = direct_symbol(in f, fi) {
+            mark_host_symbol(inout used, f.order.len(), symbol);
+        }
         let mut selected = ChunkSeq::new[ChunkSeq[u8]]();
         host_libraries(in f, in used.as_slice(), inout selected);
         if selected.len() != 2 {
@@ -1695,18 +1693,15 @@ pub fn jit_calls_checked(
             Option::Some(parts) => parts,
             Option::None => return false,
         };
-        let li = lib_of_effect(in f, inout names, effect);
-        if li == NONE64 {
+        let Option::Some(li) = lib_of_effect(in f, inout names, effect) else {
             return false;
-        }
+        };
         let base = operation_base(inout names, op);
-        let fi = fun_named(in f, in names, li, base);
-        if fi == NONE64 {
+        let Option::Some(fi) = fun_named(in f, in names, li, base) else {
             return false;
-        }
+        };
         let _ = used.try_set(li, true);
-        let symbol = direct_symbol(in f, fi);
-        if symbol != NONE32 {
+        if let Option::Some(symbol) = direct_symbol(in f, fi) {
             mark_host_symbol(inout used, f.order.len(), symbol);
         }
         let decl = a.effect_decl(a.effect_index(effect));
@@ -1894,12 +1889,12 @@ fn same_row_signature(
     true
 }
 
-// Where `::` first starts in name `sym`, or NONE64.
-fn path_sep_at(in names: Names, sym: u32) -> u64 {
+// Where `::` first starts in name `sym`.
+fn path_sep_at(in names: Names, sym: u32) -> Option[u64] {
     let n = names.size(sym);
     let sep = PATH_SEP.as_bytes();
     if n < sep.len() {
-        return NONE64;
+        return Option::None;
     }
     for k in 0..((n -% sep.len()) +% 1) {
         let mut hit = true;
@@ -1909,10 +1904,10 @@ fn path_sep_at(in names: Names, sym: u32) -> u64 {
             }
         }
         if hit {
-            return k;
+            return Option::Some(k);
         }
     }
-    NONE64
+    Option::None
 }
 
 // What Rust's lowering refuses when the program calls an operation of a
@@ -2072,10 +2067,9 @@ fn cpu_calls(
         if !names.has_prefix(callee, in EFFECT_PREFIX.as_bytes()) {
             continue;
         }
-        let sep = path_sep_at(in names, callee);
-        if sep == NONE64 {
+        let Option::Some(sep) = path_sep_at(in names, callee) else {
             continue;
-        }
+        };
         bytes.clear();
         names.write(callee, inout bytes);
         let op_start = sep +% PATH_SEP.len();
@@ -2109,10 +2103,9 @@ pub fn called_libraries(in p: Program, in names: Names) -> ChunkSeq[ChunkSeq[u8]
         if !names.has_prefix(callee, in EFFECT_PREFIX.as_bytes()) {
             continue;
         }
-        let sep = path_sep_at(in names, callee);
-        if sep == NONE64 {
+        let Option::Some(sep) = path_sep_at(in names, callee) else {
             continue;
-        }
+        };
         bytes.clear();
         names.write(callee, inout bytes);
         let lib_start = EFFECT_PREFIX.len();
@@ -2233,10 +2226,9 @@ pub fn put_foreign_facts(
 
     for k in base..o.len() {
         let callee = n32(o.try_get(k).unwrap_or(NONE64));
-        let sep = path_sep_at(in names, callee);
-        if sep == NONE64 {
+        let Option::Some(sep) = path_sep_at(in names, callee) else {
             continue;
-        }
+        };
         bytes.clear();
         names.write(callee, inout bytes);
         let eff = f.st.intern(in bytes[0..sep]);

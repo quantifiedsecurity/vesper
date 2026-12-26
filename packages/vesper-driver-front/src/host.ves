@@ -31,6 +31,7 @@ use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
 use @vesper/check-diagnostics::{
     CheckedFields,
+    InjectedModule,
     REASON_PUSH_GENERATOR,
     contract_free_module,
     empty_effect_row,
@@ -64,6 +65,7 @@ use @vesper/check-lower-input::{
     checked_all_of,
     emit_ir_input_words_lowered_of,
     emit_ir_input_words_of,
+    emit_ir_input_words_pact,
     lean_lower_input_words_lowered_of,
     lean_lower_input_words_of,
     lean_lower_input_words_pact,
@@ -71,6 +73,7 @@ use @vesper/check-lower-input::{
     optimizer_types,
     optimizer_types_lowered,
     optimizer_types_pact,
+    optimizer_types_parsed,
     pact_lowering_module,
     pact_with_module,
     recheck_pact_run,
@@ -168,7 +171,7 @@ use super::{
 };
 use super::foreign_drops::{ForeignDrops, check_foreign_drops};
 use super::interface::{interface_projections, marked_interface};
-use super::ir::{IrStatus, optimize_program};
+use super::ir::{IrStatus, emit_ir_json_of_source, optimize_program};
 use super::world::{any_effects, interface_stream, run_entry_error, world_of};
 
 // A pass this host does not run.
@@ -251,11 +254,12 @@ const STEP_HIR_INPUT: u32 = 82;
 // The driver reads a package graph itself. The read's own manifest and I/O
 // errors are reported in Vesper; a graph it reads whole is kept at `Graph`
 // and assembled by the driver, whose stream `HostSession::assembled` reads.
-// `EmitIr`'s return code for the lowering input
-// (`EMIT_IR_LOWER_INPUT` of @vesper/driver-front), and the first word of
-// `emit_ir_input_words` when it produced the input (`PRODUCED` of
-// @vesper/check-lower-input).
+// `EmitIr`'s return codes for the lowering input and for finished JSON
+// (`EMIT_IR_LOWER_INPUT` and `EMIT_IR_JSON` of @vesper/driver-front), and the
+// first word of `emit_ir_input_words` when it produced the input (`PRODUCED`
+// of @vesper/check-lower-input).
 const EMIT_IR_LOWER_INPUT: i64 = 2;
+const EMIT_IR_JSON: i64 = 3;
 const INPUT_PRODUCED: u64 = 1;
 // `EmitLean`'s request: its first byte asks for the lowering input
 // (`EMIT_LEAN_LOWER_INPUT` of @vesper/driver-passes), and the return code
@@ -905,27 +909,35 @@ fn hir_input(inout s: HostSession) -> i64 {
         }
     };
     let ast = if s.ast_optimize {
-        let (a, changed) = match optimized_ast_of(in text.as_str(), sink parsed, lowered) {
-            Option::Some(result) => result,
-            Option::None => return declined(inout s, WHY_HIR_OPTIMIZER_DECLINED),
-        };
-        // A rewritten tensor module is checked again, as `lowering_module` does.
-        if changed && !s.packaged {
-            match tensor_module_of(in a) {
-                TensorModule::NotTensor => {},
-                TensorModule::TensorElaborated(_) => {},
-                TensorModule::TensorUnsupported =>
-                    return declined(inout s, WHY_HIR_TENSOR_UNSUPPORTED),
-                TensorModule::TensorInvalid(found) => {
-                    let mut message = ChunkSeq::new[u8]();
-                    message.extend(in OPTIMIZER_VALIDATION_FAILED.as_bytes());
-                    let shown = tensor_diagnostics_debug(in found);
-                    message.extend(in shown.as_slice());
-                    return lowering_failed(inout s, in message);
-                },
-            }
+        match optimized_ast_of(in text.as_str(), sink parsed, lowered) {
+            Option::Some(result) => {
+                let (a, changed) = result;
+                // A rewritten tensor module is checked again, as
+                // `lowering_module` does.
+                if changed && !s.packaged {
+                    match tensor_module_of(in a) {
+                        TensorModule::NotTensor => {},
+                        TensorModule::TensorElaborated(_) => {},
+                        TensorModule::TensorUnsupported =>
+                            return declined(inout s, WHY_HIR_TENSOR_UNSUPPORTED),
+                        TensorModule::TensorInvalid(found) => {
+                            let mut message = ChunkSeq::new[u8]();
+                            message.extend(in OPTIMIZER_VALIDATION_FAILED.as_bytes());
+                            let shown = tensor_diagnostics_debug(in found);
+                            message.extend(in shown.as_slice());
+                            return lowering_failed(inout s, in message);
+                        },
+                    }
+                }
+                a
+            },
+            // A module with conformances is optimized with the types the
+            // Pact front end gives it.
+            Option::None => match pact_optimized_ast(in s, in text.as_str()) {
+                Option::Some(a) => a,
+                Option::None => return declined(inout s, WHY_HIR_OPTIMIZER_DECLINED),
+            },
         }
-        a
     } else {
         parsed
     };
@@ -1460,23 +1472,51 @@ fn lowering_failed(inout s.{text}: HostSession, in message: ChunkSeq[u8]) -> i64
 }
 
 fn emit_ir_input(inout s: HostSession) -> i64 {
-    let (text, parsed) = match lowering_module(in s) {
-        Lowering::LowerModule(text, parsed) => (text, parsed),
+    let why = match lowering_module(in s) {
+        Lowering::LowerModule(text, parsed) => {
+            let words = if has_generator(in parsed) {
+                emit_ir_input_words_lowered_of(in text.as_str(), in parsed)
+            } else {
+                emit_ir_input_words_of(in text.as_str(), in parsed)
+            };
+            if words.try_get(0).unwrap_or(0) == INPUT_PRODUCED {
+                return emit_ir_answer(inout s, in words);
+            }
+            WHY_IR_INPUT_NOT_PRODUCED
+        },
         Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
-        Lowering::LowerDeclined => return declined(inout s, WHY_IR_LOWERING_DECLINED),
+        Lowering::LowerDeclined => WHY_IR_LOWERING_DECLINED,
     };
-    let words = if has_generator(in parsed) {
-        emit_ir_input_words_lowered_of(in text.as_str(), in parsed)
-    } else {
-        emit_ir_input_words_of(in text.as_str(), in parsed)
-    };
-    let first = match words.try_get(0) {
-        Option::Some(w) => w,
-        Option::None => 0,
-    };
-    if first != INPUT_PRODUCED {
-        return declined(inout s, WHY_IR_INPUT_NOT_PRODUCED);
+    match pact_ir_json(in s) {
+        Option::Some(json) => {
+            s.text = json;
+            EMIT_IR_JSON
+        },
+        Option::None => declined(inout s, why),
     }
+}
+
+// The `--emit ir` JSON of a single-file session through the module the Pact
+// front end ends with, for the modules the ordinary front end does not lower.
+fn pact_ir_json(in s: HostSession) -> Option[ChunkSeq[u8]] {
+    let text = pact_emit_text(in s)?;
+    let parsed = session_ast_mode(in s, in text.as_str(), false)?;
+    let m = pact_resolved_module(in text.as_str(), in parsed, s.ast_optimize)?;
+    let words = emit_ir_input_words_pact(in m);
+    if words.try_get(0).unwrap_or(0) != INPUT_PRODUCED {
+        return Option::None;
+    }
+    let mut input = ChunkSeq::new[u8]();
+    push_word_bytes(inout input, in words.as_slice(), 1);
+    let (status, json) = emit_ir_json_of_source(in input.as_slice(), s.ir_optimize, text.len());
+    if status != IrStatus::Ok {
+        return Option::None;
+    }
+    Option::Some(json)
+}
+
+// The produced lowering input `words` as the session's text.
+fn emit_ir_answer(inout s.{text}: HostSession, in words: ChunkSeq[u64]) -> i64 {
     s.text.clear();
     push_word_bytes(inout s.text, in words.as_slice(), 1);
     EMIT_IR_LOWER_INPUT
@@ -1775,27 +1815,50 @@ fn pact_single_file_run(in s: HostSession) -> Option[(String, Ast, RunLowering)]
 }
 
 fn pact_run_of(in text: Str, in a: Ast, optimize: bool) -> Option[(String, Ast, RunLowering)] {
+    let resolved = pact_resolved_module(in text, in a, optimize)?;
+    let run = run_lowering_pact(in resolved)?;
+    Option::Some((resolved.text, resolved.module, run))
+}
+
+// The module the Pact front end ends with, after the optimizer when
+// `optimize`, for a module without generators or `dyn` types that the ordinary
+// front end does not type: one with conformances, derives or bounded functions.
+fn pact_resolved_module(in text: Str, in a: Ast, optimize: bool) -> Option[InjectedModule] {
     if !typing_declined(in text, in a) || has_generator(in a) || has_dyn_type(in a) {
         return Option::None;
     }
     let first = pact_lowering_module(in text, in a)?;
-    let resolved = if optimize {
-        let typed = optimizer_types_pact(in first)?;
-        let (optimized, changed) = optimize_checked(
-            sink typed.ast,
-            in typed.codes,
-            in typed.inferred,
-        );
-        if changed {
-            recheck_pact_run(in first, in optimized, text.len())?
-        } else {
-            first
-        }
+    if !optimize {
+        return Option::Some(first);
+    }
+    let typed = optimizer_types_pact(in first)?;
+    let (optimized, changed) = optimize_checked(sink typed.ast, in typed.codes, in typed.inferred);
+    if changed {
+        recheck_pact_run(in first, in optimized, text.len())
     } else {
-        first
-    };
-    let run = run_lowering_pact(in resolved)?;
-    Option::Some((resolved.text, resolved.module, run))
+        Option::Some(first)
+    }
+}
+
+// The source of a session the Pact route of the emitters takes: one file,
+// without tests or a sugar expansion.
+fn pact_emit_text(in s: HostSession) -> Option[String] {
+    if s.packaged || s.include_tests || !s.expansion.is_empty() {
+        return Option::None;
+    }
+    session_text(in s)
+}
+
+// The parsed module of `text` after the AST optimizer, typed as the module
+// the Pact front end ends with.
+fn pact_optimized_ast(in s: HostSession, in text: Str) -> Option[Ast] {
+    let _ = pact_emit_text(in s)?;
+    let parsed = session_ast(in s, in text)?;
+    let probe = session_ast_mode(in s, in text, false)?;
+    let m = pact_resolved_module(in text, in probe, false)?;
+    let typed = optimizer_types_parsed(in m, in parsed, text.len())?;
+    let (optimized, _) = optimize_checked(sink typed.ast, in typed.codes, in typed.inferred);
+    Option::Some(optimized)
 }
 
 // `run`, or where the plain front end could not lower `parsed` (a `Telemetrable`
@@ -1814,6 +1877,21 @@ fn front_end_run(
             (pass.text, parsed, RunLowering { words: pass.words, calls: pass.calls }),
         Option::None => (text, parsed, run),
     }
+}
+
+// A single file whose bounded functions use only built-in impls has no impl of
+// its own, and the AST optimizer has no type table for it, so `lowering_module`
+// declines it. `run` takes such a file as written.
+fn bounded_as_written(in s: HostSession) -> Option[(String, Ast)] {
+    if !s.ast_optimize || s.packaged || s.include_tests {
+        return Option::None;
+    }
+    let text = session_text(in s)?;
+    let (parsed, lowered) = lowering_parse(in s, in text.as_str(), true, true)?;
+    if lowered || parsed.m_bounds.is_empty() {
+        return Option::None;
+    }
+    Option::Some((text, parsed))
 }
 
 // A source file that uses destination holes, with their operations declared
@@ -1857,7 +1935,10 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: bool
                 let (text, parsed) = match lowering_module(in s) {
                     Lowering::LowerModule(text, parsed) => (text, parsed),
                     Lowering::LowerFailed(message) => return lowering_failed(inout s, in message),
-                    Lowering::LowerDeclined => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
+                    Lowering::LowerDeclined => match bounded_as_written(in s) {
+                        Option::Some(module) => module,
+                        Option::None => return declined(inout s, WHY_RUN_LOWERING_DECLINED),
+                    },
                 };
                 if has_generator(in parsed) {
                     let run = run_lowering_lowered_of(in text.as_str(), in parsed);
@@ -3994,27 +4075,29 @@ fn resource_domains(in s: HostSession) -> ChunkSeq[ChunkSeq[u8]] {
         Option::Some(texts) => texts,
         Option::None => return domains,
     };
-    let prefix = DOMAIN_DIRECTIVE.as_bytes();
     for body in texts.as_slice() {
-        let mut start: u64 = 0;
-        for end in 0..body.len() {
-            if body.try_get(end).unwrap_or(0) != LINE_END {
-                continue;
-            }
-            while start < end && body.try_get(start).unwrap_or(0) == INDENT_BYTE {
-                start = start +% 1;
-            }
-            if end -% start > prefix.len()
-                && body.as_slice()[start..(start +% prefix.len())].eq(in prefix)
-            {
-                let mut line = ChunkSeq::new[u8]();
-                line.extend(in body.as_slice()[(start +% prefix.len())..end]);
-                domains.push(sink line);
-            }
-            start = end +% 1;
-        }
+        push_domains(in body.as_slice(), inout domains);
     }
     domains
+}
+
+fn push_domains(in body: Slice[u8], inout domains: ChunkSeq[ChunkSeq[u8]]) {
+    let prefix = DOMAIN_DIRECTIVE.as_bytes();
+    let mut start: u64 = 0;
+    for end in 0..body.len() {
+        if body.try_get(end).unwrap_or(0) != LINE_END {
+            continue;
+        }
+        while start < end && body.try_get(start).unwrap_or(0) == INDENT_BYTE {
+            start = start +% 1;
+        }
+        if end -% start > prefix.len() && body[start..(start +% prefix.len())].eq(in prefix) {
+            let mut line = ChunkSeq::new[u8]();
+            line.extend(in body[(start +% prefix.len())..end]);
+            domains.push(sink line);
+        }
+        start = end +% 1;
+    }
 }
 
 // The declarations a standalone file's directives hold.

@@ -30,7 +30,12 @@ use @vesper/ast::{
     lit_at,
     none,
 };
-use @vesper/check-data::names::{CHECKED_INDEX_MUT, STRUCT_BASE, sequence_empty_name};
+use @vesper/check-data::names::{
+    CHECKED_INDEX_MUT,
+    RECEIVER_INOUT_MARKER,
+    STRUCT_BASE,
+    sequence_empty_name,
+};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
 use @vesper/check-data::world::{bounds_new, read_mode};
 use @vesper/check-lower-input::{LintFacts, LintWorld, lint_fn_node, lint_name_bytes};
@@ -95,7 +100,7 @@ pub const RESTRICTED: u64 = 633;
 const EX_STRUCT: u8 = 4;
 const EX_INDEX: u8 = 8;
 const EX_TRY: u8 = 9;
-const EX_ASSIGN: u8 = 12;
+pub const EX_ASSIGN: u8 = 12;
 const EX_MATCH: u8 = 14;
 const EX_CLOSURE: u8 = 15;
 const EX_HANDLE: u8 = 16;
@@ -220,7 +225,7 @@ pub fn idiom_message(finding: IdiomFinding) -> Str {
     }
 }
 
-fn add_finding(
+pub fn add_finding(
     inout r#out: ChunkSeq[IdiomFinding],
     code: u64,
     fi: u64,
@@ -254,7 +259,7 @@ fn float_type(in world: L, ty: u32) -> bool {
     t.kind == TyKind::Named && t.n == 0 && (t.name == known.f32_ || t.name == known.f64_)
 }
 
-fn exact_integer(in world: L, ty: u32) -> bool {
+pub fn exact_integer(in world: L, ty: u32) -> bool {
     let t = world.ctx.types.node(ty);
     t.kind == TyKind::Lit
         || (t.kind == TyKind::Named && t.n == 0 && world.ctx.world.k.is_integer(t.name))
@@ -556,11 +561,11 @@ fn scan_binary(
     }
 }
 
-fn tokens_start(in tokens: Tokens, at: u64) -> u64 {
+pub fn tokens_start(in tokens: Tokens, at: u64) -> u64 {
     widen_u64(tokens.start.try_get(at).unwrap_or(none()))
 }
 
-fn token_at(in tokens: Tokens, start: u64) -> u64 {
+pub fn token_at(in tokens: Tokens, start: u64) -> u64 {
     let mut lo: u64 = 0;
     let mut hi = tokens.start.len();
     while lo < hi {
@@ -574,11 +579,11 @@ fn token_at(in tokens: Tokens, start: u64) -> u64 {
     lo
 }
 
-fn trivia(k: u8) -> bool {
+pub fn trivia(k: u8) -> bool {
     k == k_whitespace() || k == k_comment() || k == k_block_comment()
 }
 
-fn token_kind(in tokens: Tokens, at: u64) -> u8 {
+pub fn token_kind(in tokens: Tokens, at: u64) -> u8 {
     tokens.kind.try_get(at).unwrap_or(0)
 }
 
@@ -774,7 +779,7 @@ fn has_duplicate_literal_arms(in ast: Ast, arm_list: u32) -> bool {
     false
 }
 
-fn same_place_ast(in ast: Ast, a_id: u32, b_id: u32) -> bool {
+pub fn same_place_ast(in ast: Ast, a_id: u32, b_id: u32) -> bool {
     if a_id == none() || b_id == none() {
         return false;
     }
@@ -861,7 +866,7 @@ fn bool_pat_value(in ast: Ast, pat_id: u32) -> Option[bool] {
     }
 }
 
-fn bool_expr_value(in ast: Ast, id: u32) -> Option[bool] {
+pub fn bool_expr_value(in ast: Ast, id: u32) -> Option[bool] {
     let inner = unwrap_trivial_block(in ast, id);
     if inner == none() {
         return Option::None;
@@ -892,7 +897,7 @@ fn bool_match_polarity(in ast: Ast, arm_list: u32) -> Option[bool] {
     Option::Some(p0 == v0)
 }
 
-fn is_zero_literal(in ast: Ast, id: u32) -> bool {
+pub fn is_zero_literal(in ast: Ast, id: u32) -> bool {
     let e = expr_at(in ast, id);
     if e.kind != EX_LITERAL {
         return false;
@@ -1406,7 +1411,7 @@ fn has_effect(in ast: Ast, row: u32, in name: Str) -> bool {
     false
 }
 
-fn ast_symbol_is(in ast: Ast, sym: u32, in text: Str) -> bool {
+pub fn ast_symbol_is(in ast: Ast, sym: u32, in text: Str) -> bool {
     let bytes = lint_name_bytes(in ast, sym);
     bytes.as_slice().eq(in text.as_bytes())
 }
@@ -3027,6 +3032,9 @@ const VECTOR_STORE: Str = "Vec::store";
 const VECTOR_STORE_MASKED: Str = "Vec::store_masked";
 const PROFILE_STORE_MASKED: Str = "VVec::store_masked";
 
+// The step a `for x in inout s` loop calls.
+const LOOP_STEP_METHOD: Str = "next";
+
 // Lowering reads the base of a sub-slice before passing the view by
 // exclusive loan. A shared base would make that call ill-typed.
 pub fn lends_exclusive_view(in ast: Ast, f: FnNode, start: u64) -> bool {
@@ -3081,6 +3089,17 @@ pub fn lends_exclusive_view(in ast: Ast, f: FnNode, start: u64) -> bool {
                 && rooted_at(in ast, expr_at(in ast, callee.a), name)
             {
                 return true;
+            }
+            // `(inout s).next()`, the step of `for x in inout s`, lends `s` or
+            // its elements.
+            if callee.kind == EX_FIELD && ast_symbol_is(in ast, callee.b, in LOOP_STEP_METHOD) {
+                let receiver = expr_at(in ast, callee.a);
+                if receiver.kind == EX_UNARY
+                    && ast_symbol_is(in ast, receiver.a, in RECEIVER_INOUT_MARKER)
+                    && rooted_at(in ast, expr_at(in ast, receiver.b), name)
+                {
+                    return true;
+                }
             }
         }
     }

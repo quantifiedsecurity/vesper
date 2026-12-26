@@ -17,7 +17,15 @@ use @vesper/front::kinds::{
 use @vesper/front::lex::{lex_sugar_with_limits, max_source_bytes, max_tokens, token_end};
 use @vesper/front::parse::{LINT_ALLOW, LINT_DENY, LINT_WARN, hard_depth, parse_surface_tokens};
 use @vesper/front::tree::{NodeKind, build_tree, tree_new};
-use @vesper/lint::policy::{lint_available, lint_count, lint_name, lint_severity};
+use @vesper/lint::checks::{check_opt_in, is_check};
+use @vesper/lint::policy::{
+    denied_checks,
+    lint_available,
+    lint_count,
+    lint_named,
+    lint_rule,
+    lint_severity,
+};
 
 const ALLOW: u64 = 1;
 const WARN: u64 = 2;
@@ -71,13 +79,19 @@ fn matches(in bytes: Slice[u8], in t: Tokens, i: u64, in name: Str) -> bool {
     true
 }
 
+// The rule or check the token names.
 fn lint_id_of(in bytes: Slice[u8], in t: Tokens, i: u64) -> u64 {
-    for id in 0..lint_count() {
-        if matches(in bytes, in t, i, in lint_name(id)) {
-            return id;
-        }
+    let begin = start(in t, i);
+    let end = token_end(in t, i);
+    if end < begin || end > bytes.len() {
+        return lint_count();
     }
-    lint_count()
+    handle Fail[RuntimeError] in {
+        lint_named(in bytes[begin..end])
+    } with {
+        return v => v,
+        raise(_, _) => lint_count(),
+    }
 }
 
 fn rationale(in bytes: Slice[u8], in t: Tokens, i: u64) -> bool {
@@ -220,7 +234,8 @@ pub fn read_scopes(in bytes: Slice[u8], in policy: Slice[u64]) -> Scopes {
         if level == ALLOW
             && bare
             && (lint_severity(in policy, lint) == DENY
-                || scoped_level(in entries.as_slice(), in policy, lint, first, last) == DENY)
+                || scoped_level(in entries.as_slice(), in policy, lint, first, last) == DENY
+                || covers_denied_check(in entries.as_slice(), in policy, lint, first, last))
         {
             return Scopes { entries, error: "@allow for a denied lint requires reason = \"...\"" };
         }
@@ -250,6 +265,39 @@ pub fn effective_level(
     scoped_level(in scopes.entries.as_slice(), in policy, lint, start, end)
 }
 
+// Whether `rule` has a check that is denied by name here, which only an
+// attribute with a reason may allow.
+fn covers_denied_check(
+    in entries: Slice[Scope],
+    in policy: Slice[u64],
+    rule: u64,
+    start: u64,
+    end: u64,
+) -> bool {
+    for check in denied_checks(in policy) {
+        if lint_rule(check) == rule {
+            return true;
+        }
+    }
+    for i in 0..entries.len() {
+        if let Option::Some(scope) = entries.try_get(i) {
+            if scope.level == DENY
+                && is_check(scope.lint)
+                && lint_rule(scope.lint) == rule
+                && scope.start <= start
+                && end <= scope.end
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The innermost attribute that names the lint decides, or else the manifest.
+// A check is also covered by its rule's attributes, and its own name wins over
+// its rule's on the same item. A rule's attribute turns an opt-in check off but
+// never on.
 fn scoped_level(
     in entries: Slice[Scope],
     in policy: Slice[u64],
@@ -257,15 +305,25 @@ fn scoped_level(
     start: u64,
     end: u64,
 ) -> u64 {
+    let rule = lint_rule(lint);
+    let opt_in = is_check(lint) && check_opt_in(lint);
     let mut level = lint_severity(in policy, lint);
     let mut width = MAX_WIDTH;
+    let mut named = false;
     for i in 0..entries.len() {
         match entries.try_get(i) {
             Option::Some(scope) => {
                 let size = scope.end -% scope.start;
-                if scope.lint == lint && scope.start <= start && end <= scope.end && size <= width {
+                let own = scope.lint == lint;
+                let by_rule = !own && scope.lint == rule && (!opt_in || scope.level == ALLOW);
+                if (own || by_rule)
+                    && scope.start <= start
+                    && end <= scope.end
+                    && (size < width || (size == width && (own || !named)))
+                {
                     width = size;
                     level = scope.level;
+                    named = own;
                 }
             },
             Option::None => {},

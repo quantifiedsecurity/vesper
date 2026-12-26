@@ -87,7 +87,9 @@ use @vesper/front::kinds::{
 };
 use @vesper/front::lex::{lex_raw, max_source_bytes, max_tokens};
 use @vesper/lint::{AnalysisLimits, LintFail, apply_edits};
+use @vesper/lint::checks::{check_message, check_name, is_check};
 use @vesper/lint::policy::{
+    denied_checks,
     lint_available,
     lint_code,
     lint_code_number,
@@ -128,6 +130,7 @@ use self::idioms::{
     syntax_idiom_findings,
 };
 pub use self::authority::{collect_authority};
+use self::check_scan::check_findings;
 use self::comprehension::{COMPREHENSION, comprehension_findings, comprehension_message};
 use self::flow_lints::{
     MANUAL_COMBINATOR,
@@ -139,6 +142,7 @@ use self::flow_lints::{
     flow_rule,
     verified_findings,
 };
+use self::vesper_checks::{check_replacement, module_checks};
 pub use self::perf_lints::{OperatorIndex, operator_index, operator_storage, retain_operators};
 use self::perf_lints::{
     OVEROWNED_VIEW,
@@ -560,6 +564,9 @@ fn put_reason(inout o: ChunkSeq[u8], reason: u64, in facts: LintFacts) {
 // when a narrow detector exists, report incomplete coverage for its broader
 // manuscript rule until the full analysis is implemented.
 fn surface_sugar_rule(rule: u64) -> bool {
+    if is_check(rule) {
+        return false;
+    }
     let code = lint_code_number(rule);
     code == CODE_NUMBER_STD_SUGAR || code == CODE_NUMBER_SUGAR || code == COMPREHENSION
 }
@@ -1831,7 +1838,11 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
 // The new catalog rules currently recognize conservative subsets. A runner
 // existing is not proof that every case in the rule has been examined.
 // Enforcement of an explicitly configured deny must therefore fail closed.
+// A check is one detection, so it is complete by definition.
 fn incomplete_rule(rule: u64) -> bool {
+    if is_check(rule) {
+        return false;
+    }
     let code = lint_code_number(rule);
     code != CODE_NUMBER_OVERBROAD
         && code != PREFER_OPERATORS
@@ -2761,6 +2772,9 @@ fn partial_report(
             pass.unavailable_denied.push(rule);
         }
     }
+    for check in denied_checks(in levels) {
+        pass.unavailable_denied.push(check);
+    }
     for i in 0..scopes.entries.len() {
         match scopes.entries.try_get(i) {
             Option::Some(scope) => {
@@ -2807,7 +2821,13 @@ fn partial_report(
                 finding.message_at = pass.strings.len();
                 let message = catalog_message(item);
                 put(inout pass.strings, in message);
-                finding.message_len = message.as_bytes().len();
+                // A check's message ends with the name that sets its level.
+                if is_check(item.code) {
+                    put(inout pass.strings, in CHECK_NAME_OPEN);
+                    put(inout pass.strings, in check_name(item.code));
+                    put(inout pass.strings, in CHECK_NAME_CLOSE);
+                }
+                finding.message_len = pass.strings.len() -% finding.message_at;
                 finding.detail_at = pass.strings.len();
                 put(inout pass.strings, in "{\n        \"kind\": \"catalog\",\n        \"lint\": ");
                 put_json_string(inout pass.strings, in lint_name(rule).as_bytes());
@@ -2821,6 +2841,8 @@ fn partial_report(
     pass
 }
 
+const CHECK_NAME_OPEN: Str = " (";
+const CHECK_NAME_CLOSE: Str = ")";
 const PACKAGE_CATALOG_TEXT_MISMATCH: Str = "package_catalog: source text mismatch";
 const PACKAGE_CATALOG_EMPTY_INDEX: Str = "package_catalog: empty file index";
 const PACKAGE_CATALOG_WORLD_FAILED: Str = "package_catalog: lint_world_of failed";
@@ -3791,7 +3813,9 @@ fn attach_package_sugars(
 const SUGAR_SEARCH_LIMIT: Str = "lint: sugar search exceeded its work or candidate limit";
 
 fn catalog_message(item: IdiomFinding) -> Str {
-    if substructural_rule(item.code) {
+    if is_check(item.code) {
+        check_message(item.code)
+    } else if substructural_rule(item.code) {
         substructural_message(item)
     } else if flow_rule(item.code) {
         flow_message(item)
@@ -3804,7 +3828,11 @@ fn catalog_message(item: IdiomFinding) -> Str {
     }
 }
 
+// The rule with this code number, or the check this finding code is.
 fn rule_for_number(code: u64) -> u64 {
+    if is_check(code) {
+        return code;
+    }
     for id in 0..lint_count() {
         if lint_code_number(id) == code {
             return id;
@@ -4160,6 +4188,10 @@ fn catalog_findings(
     idioms.extend(in perf.as_slice());
     let comprehensions = comprehension_findings(in ast, in world, in sorted);
     idioms.extend(in comprehensions.as_slice());
+    let checks = check_findings(in ast, in world, in tokens, in bytes, in sorted);
+    idioms.extend(in checks.as_slice());
+    let own = module_checks(in ast, in world, in tokens, in bytes, in sorted);
+    idioms.extend(in own.found.as_slice());
     idioms
 }
 
@@ -5175,6 +5207,10 @@ fn analyze_checked_pass(
     idioms.extend(in perf.as_slice());
     let comprehensions = comprehension_findings(in module, in world, in sorted);
     idioms.extend(in comprehensions.as_slice());
+    let checks = check_findings(in module, in world, in tokens, in checked_bytes, in sorted);
+    idioms.extend(in checks.as_slice());
+    let own = module_checks(in module, in world, in tokens, in checked_bytes, in sorted);
+    idioms.extend(in own.found.as_slice());
     for i in 0..idioms.len() {
         match idioms.try_get(i) {
             Option::None => {},
@@ -5196,6 +5232,12 @@ fn analyze_checked_pass(
                 let message_at = strings.len();
                 let message = catalog_message(item);
                 put(inout strings, in message);
+                if is_check(item.code) {
+                    put(inout strings, in CHECK_NAME_OPEN);
+                    put(inout strings, in check_name(item.code));
+                    put(inout strings, in CHECK_NAME_CLOSE);
+                }
+                let message_len = strings.len() -% message_at;
                 let detail_at = strings.len();
                 put(inout strings, in "{\n        \"kind\": \"catalog\",\n        \"lint\": ");
                 put_json_string(inout strings, in lint_name(rule).as_bytes());
@@ -5299,7 +5341,29 @@ fn analyze_checked_pass(
                         }
                     }
                 }
-                let replacement = if item.code == BOOLEAN_IF {
+                let replacement = if is_check(item.code) {
+                    match check_replacement(in own, item) {
+                        Option::Some((from, to, rep)) => {
+                            // Only text the file holds as the checks read it
+                            // is replaced.
+                            match map_span(in mappings, from, to) {
+                                Option::Some((lo, hi)) => {
+                                    if hi <= bytes.len()
+                                        && bytes[lo..hi].eq(in checked_bytes[from..to])
+                                    {
+                                        edit_start = lo;
+                                        edit_end = hi;
+                                        Option::Some(rep)
+                                    } else {
+                                        Option::None
+                                    }
+                                },
+                                Option::None => Option::None,
+                            }
+                        },
+                        Option::None => Option::None,
+                    }
+                } else if item.code == BOOLEAN_IF {
                     idiom_boolean_replacement(in module, in tokens, in checked_bytes, item)
                 } else if flow_rule(item.code) {
                     flow_replacement(in module, in world, in tokens, in checked_bytes, item)
@@ -5342,7 +5406,7 @@ fn analyze_checked_pass(
                     function_at,
                     function_len: name_len,
                     message_at,
-                    message_len: message.as_bytes().len(),
+                    message_len,
                     detail_at,
                     detail_len: strings.len() -% detail_at,
                     fixable,
@@ -5521,6 +5585,11 @@ fn analyze_checked_pass(
             && (incomplete_rule(rule) || surface_sugar_rule(rule));
         if is_denied && (unavailable_configured || skipped_explicit_deny || incomplete_configured) {
             unavailable_denied.push(rule);
+        }
+    }
+    if incomplete_bodies {
+        for check in denied_checks(in levels) {
+            unavailable_denied.push(check);
         }
     }
     for i in 0..scopes.entries.len() {

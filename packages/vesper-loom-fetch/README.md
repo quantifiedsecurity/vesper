@@ -9,7 +9,7 @@ Linux x86-64, Linux AArch64, macOS AArch64 and Windows x86-64 are supported. A p
 ## API
 
 * `parse_url(text)` accepts `http[s]://host[:port]/path` and refuses credentials, a query and a fragment. `url_text(url)` is its canonical form.
-* `fetch(url, roots, agent, etag, limits)` sends one request on a connection of its own. A non-empty `etag` sends `If-None-Match`. `exchange` does the same over a connected descriptor the caller owns.
+* `fetch(url, roots, agent, etag, limits)` sends one request on a connection of its own. A non-empty `etag` sends `If-None-Match`. On Windows, when the roots are the system's and do not reach a server's chain, `fetch` asks Windows' own chain check for the root and, if Windows accepts the chain, sends the request again on a second connection that trusts it. `exchange` sends the request over a connected descriptor the caller owns, with the roots it is given.
 * The `Response` holds the status, and for 200 the body and the entity tag. Any other status, redirects included, carries neither.
 * `fetch_cached(url, roots, agent, directory, limits)` keeps each tagged 200 response in `directory` and answers a 304 from it.
 * `Limits` holds the largest body, the time one connection attempt may take and the time one wait for the server may take.

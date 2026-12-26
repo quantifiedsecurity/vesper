@@ -26,7 +26,7 @@ use @vesper/check-data::util::{
 };
 use @vesper/check-data::world::{Adt, Variant, World, constructor};
 use @vesper/place-ir::{BlockRow, InstRow, Program};
-use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use @vesper/place-ir::codes::{LITERAL_BODY_WORDS, Lit, Op, PATTERN_HEAD_WORDS, Pat, Term};
 use @vesper/vsys::module_memory::{CARRIER_INTO, CARRIER_RAW, CARRIER_SECOND};
 use self::arithmetic::{
     decide,
@@ -52,10 +52,13 @@ use self::build::{
     B_IMPLICIT,
     B_INSTANCE,
     D_DEF,
+    ELEMENT_ARRAY_LIMIT,
     K_DEF,
     K_MEASURED,
     K_PARTIAL,
     K_UNCHECKED,
+    LONG_ARRAY_READ,
+    LONG_ARRAY_WRITE,
     MONAD_PARAM,
     OP_ADD,
     OP_BIT_AND,
@@ -117,6 +120,7 @@ use self::cfg::{
     Fun,
     NONE32,
     NONE64,
+    OPEN_BRACKET,
     arg_at,
     arm_bindings,
     array_op,
@@ -150,6 +154,7 @@ use self::tm::{
     CLASS_SCAN_ARITY,
     binary,
     class_scan,
+    empty,
     gapp1,
     gapp2,
     gapp3,
@@ -157,8 +162,15 @@ use self::tm::{
     global2,
     ite,
     nat_u64 as term_nat,
+    project,
     project_fixed,
+    range_test,
+    sref as term_sref,
+    tuple,
+    tuple_get,
+    unary,
     unit as term_unit,
+    within,
 };
 use self::ty::{emit_ty, primitive, spells, ty_check};
 
@@ -167,6 +179,12 @@ pub const BYTE_STRING_REFUSAL: Str = "byte strings are unsupported in Lean extra
 pub const BYTE_STRING_PATTERN_REFUSAL: Str = "byte string pattern";
 // The name of a branch's condition hypothesis, which no source name spells.
 const BRANCH_HYPOTHESIS: Str = "_$branch";
+// The names a range test binds, before their index.
+const RANGE_VALUE: Str = "$range";
+// An indexed assignment's operator is `[]` and then the assignment's, and its
+// value is the `(index, value)` pair.
+const ARRAY_WRITE_PREFIX: Str = "[]";
+const ARRAY_WRITE_PAIR: u64 = 2;
 // The hypothesis that a measured loop's invariant holds.
 const INVARIANT_HYPOTHESIS: Str = "_$invariant";
 // Marks the `partial` copy of a measured loop's header.
@@ -1079,17 +1097,67 @@ fn project_value(
     proj_tail(inout builder, in types, in path, ty);
 }
 
-// The base of an update at depth `depth`: `root.f1.f2...fd` as field
-// projections.
-fn update_base(inout builder: B, root: u32, in path: ChunkSeq[u32], depth: u64) {
-    for i in 0..depth {
-        builder.w(T_PROJECT);
+// The position `field` names in the tuple type `ty`, else NONE64.
+fn tuple_position(in builder: B, in types: Types, ty: u32, field: u32) -> u64 {
+    if ty == NONE32 || types.node(ty).kind != TyKind::Tuple {
+        return NONE64;
     }
-    builder.sref(root);
-    for i in 0..depth {
-        builder.w(0);
-        builder.ident(u32_at(in path, i));
+    let index = parse_index(in builder, field);
+    if index == NONE64 || index >= w(types.node(ty).n) {
+        NONE64
+    } else {
+        index
     }
+}
+
+// The place `path[..depth]` below the local `root` of type `root_ty`: fields
+// of structs and positions of tuples.
+fn place_term(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    root: u32,
+    root_ty: u32,
+    in path: ChunkSeq[u32],
+    depth: u64,
+) -> T {
+    let mut term = term_sref(inout builder, root);
+    let mut ty = root_ty;
+    for i in 0..depth {
+        let field = u32_at(in path, i);
+        let position = tuple_position(in builder, in types, ty, field);
+        term = if position == NONE64 {
+            project(inout builder, term, field)
+        } else {
+            tuple_get(inout builder, term, position, w(types.node(ty).n))
+        };
+        ty = field_type(inout types, in builder, in env.world, ty, field);
+    }
+    term
+}
+
+// Keeps only the words of `term`, moved down to `scratch`.
+fn keep_term(inout builder: B, scratch: u64, term: T) {
+    let start = builder.at();
+    builder.put(term);
+    let words = builder.cut(start);
+    builder.words.truncate(scratch);
+    builder.paste(in words);
+}
+
+// The base of an update at depth `depth`.
+fn update_base(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    root: u32,
+    root_ty: u32,
+    in path: ChunkSeq[u32],
+    depth: u64,
+) {
+    let scratch = builder.at();
+    let term = place_term(inout builder, inout types, in env, root, root_ty, in path, depth);
+    keep_term(inout builder, scratch, term);
 }
 
 // `update_place_typed(world, place, value, root_ty, rec)`: `value` was
@@ -1099,6 +1167,7 @@ fn update(
     inout types: Types,
     in env: X,
     root: u32,
+    root_ty: u32,
     in path: ChunkSeq[u32],
     depth: u64,
     ty: u32,
@@ -1110,6 +1179,44 @@ fn update(
     }
     let field = u32_at(in path, depth);
     let field_ty = field_type(inout types, in builder, in env.world, ty, field);
+    let position = tuple_position(in builder, in types, ty, field);
+    if position != NONE64 {
+        // A tuple is rebuilt around the one position that changes.
+        let arity = w(types.node(ty).n);
+        if arity > 1 {
+            builder.w(T_TUPLE);
+            builder.w(arity);
+        }
+        for i in 0..arity {
+            if i == position {
+                update(
+                    inout builder,
+                    inout types,
+                    in env,
+                    root,
+                    root_ty,
+                    in path,
+                    inc(depth),
+                    field_ty,
+                    in value,
+                );
+            } else {
+                let scratch = builder.at();
+                let base = place_term(
+                    inout builder,
+                    inout types,
+                    in env,
+                    root,
+                    root_ty,
+                    in path,
+                    depth,
+                );
+                let kept = tuple_get(inout builder, base, i, arity);
+                keep_term(inout builder, scratch, kept);
+            }
+        }
+        return;
+    }
     builder.check(field, in "identifier");
     let node = types.node(ty);
     let mut adt_index = NONE32;
@@ -1137,6 +1244,7 @@ fn update(
                     inout types,
                     in env,
                     root,
+                    root_ty,
                     in path,
                     inc(depth),
                     field_ty,
@@ -1146,7 +1254,7 @@ fn update(
                 // lean_nodes::project: a fixed identifier, never refused
                 builder.w(T_PROJECT);
                 builder.quiet = inc(builder.quiet);
-                update_base(inout builder, root, in path, depth);
+                update_base(inout builder, inout types, in env, root, root_ty, in path, depth);
                 builder.w(0);
                 builder.ident(field_row.name);
                 builder.quiet = builder.quiet -% 1;
@@ -1157,9 +1265,19 @@ fn update(
     }
     builder.w(T_UPDATE);
     builder.w(1);
-    update_base(inout builder, root, in path, depth);
+    update_base(inout builder, inout types, in env, root, root_ty, in path, depth);
     builder.ident(field);
-    update(inout builder, inout types, in env, root, in path, inc(depth), field_ty, in value);
+    update(
+        inout builder,
+        inout types,
+        in env,
+        root,
+        root_ty,
+        in path,
+        inc(depth),
+        field_ty,
+        in value,
+    );
 }
 
 // The path of place-ir path `i` as symbols.
@@ -1193,6 +1311,7 @@ fn let_update(
         inout types,
         in env,
         local,
+        emitter.func.local_ty(root),
         in path,
         0,
         emitter.func.local_ty(root),
@@ -1346,19 +1465,110 @@ fn box_pattern(in builder: B, in env: X, i: u64) -> bool {
     spells(in builder, n32(env.program.op(add(i, 6))), in "0")
 }
 
-// `Emitter::pattern` of the pattern at `i`.
-fn pattern(inout builder: B, in types: Types, in env: X, monadic: bool, i: u64) {
+// A range pattern's words after its head: whether it holds its last value,
+// then its first and last values as literal patterns.
+const RANGE_INCLUSIVE_AT: u64 = PATTERN_HEAD_WORDS;
+const RANGE_FIRST_AT: u64 = PATTERN_HEAD_WORDS + 1;
+const RANGE_LAST_AT: u64 = RANGE_FIRST_AT + PATTERN_HEAD_WORDS + LITERAL_BODY_WORDS;
+
+// Whether the pattern at `i` is a range or holds one.
+fn holds_range(in program: Program, i: u64) -> bool {
+    let kind = program.op(i);
+    let payload = add(i, PATTERN_HEAD_WORDS);
+    if kind == Pat::Range {
+        return true;
+    }
+    if kind == Pat::Tuple {
+        let mut cursor = inc(payload);
+        for m in 0..program.op(payload) {
+            if holds_range(in program, cursor) {
+                return true;
+            }
+            cursor = pattern_end(in program, cursor);
+        }
+    } else if kind == Pat::Constructor {
+        let mut cursor = add(payload, 3);
+        for m in 0..program.op(add(payload, 2)) {
+            if holds_range(in program, inc(cursor)) {
+                return true;
+            }
+            cursor = pattern_end(in program, inc(cursor));
+        }
+    }
+    false
+}
+
+// The test that selects the arm with pattern `i` for value `scrutinee`, which
+// `range_test` describes.
+fn arm_range_test(
+    inout builder: B,
+    in types: Types,
+    in env: X,
+    monadic: bool,
+    scrutinee: u64,
+    i: u64,
+) {
+    let mark = builder.at();
+    let mut ranges = take_vector[u64](inout builder.work.words);
+    pattern(inout builder, in types, in env, monadic, i, true, inout ranges);
+    let tested = builder.since(mark);
+    let mut bounds = empty();
+    for k in 0..ranges.len() {
+        let at = u64_at(in ranges, k);
+        let first_at = add(at, add(RANGE_FIRST_AT, PATTERN_HEAD_WORDS));
+        let last_at = add(at, add(RANGE_LAST_AT, PATTERN_HEAD_WORDS));
+        let inclusive = env.program.op(add(at, RANGE_INCLUSIVE_AT)) != 0;
+        let name = builder.numbered(in RANGE_VALUE, k);
+        let name_mark = builder.at();
+        builder.sref(name);
+        let bound_value = builder.since(name_mark);
+        let first_mark = builder.at();
+        literal(inout builder, in types, in env, first_at, NONE32);
+        let first = builder.since(first_mark);
+        let last_mark = builder.at();
+        literal(inout builder, in types, in env, last_at, NONE32);
+        let last = builder.since(last_mark);
+        let bound = within(inout builder, bound_value, first, last, inclusive);
+        bounds.push(bound);
+    }
+    return_vector[u64](inout builder.work.words, sink ranges);
+    let value_mark = builder.at();
+    value(inout builder, scrutinee);
+    let tested_value = builder.since(value_mark);
+    let test = range_test(inout builder, tested_value, tested, in bounds);
+    let words = builder.cut(test.a);
+    builder.words.truncate(mark);
+    builder.paste(in words);
+}
+
+// `Emitter::pattern` of the pattern at `i`. A range is `_`, or, in the pattern
+// of a range test (`testing`), the name numbered by the range's position in
+// `ranges`, which receives the pattern's index; a test binds no other name.
+fn pattern(
+    inout builder: B,
+    in types: Types,
+    in env: X,
+    monadic: bool,
+    i: u64,
+    testing: bool,
+    inout ranges: ChunkSeq[u64],
+) {
     if box_pattern(in builder, in env, i) {
-        pattern(inout builder, in types, in env, monadic, add(i, 7));
+        pattern(inout builder, in types, in env, monadic, add(i, 7), testing, inout ranges);
         return;
     }
     let kind = env.program.op(i);
     let payload = add(i, 3);
-    if kind == Pat::Bind {
+    if kind == Pat::Bind && !testing {
         builder.w(P_BIND);
         let name = builder.local_symbol(monadic, n32(env.program.op(payload)));
         builder.ident(name);
-    } else if kind == Pat::Wild {
+    } else if kind == Pat::Range && testing {
+        let name = builder.numbered(in RANGE_VALUE, ranges.len());
+        ranges.push(i);
+        builder.w(P_BIND);
+        builder.ident(name);
+    } else if kind == Pat::Wild || kind == Pat::Bind || kind == Pat::Range {
         builder.w(P_WILD);
     } else if kind == Pat::Literal {
         let lit_kind = env.program.op(payload);
@@ -1390,7 +1600,7 @@ fn pattern(inout builder: B, in types: Types, in env: X, monadic: bool, i: u64) 
         }
         let mut cursor = inc(payload);
         for m in 0..count {
-            pattern(inout builder, in types, in env, monadic, cursor);
+            pattern(inout builder, in types, in env, monadic, cursor, testing, inout ranges);
             cursor = pattern_end(in env.program, cursor);
         }
     } else if kind == Pat::Constructor {
@@ -1421,7 +1631,7 @@ fn pattern(inout builder: B, in types: Types, in env: X, monadic: bool, i: u64) 
                 builder.fail(in "missing pattern field");
                 builder.w(P_WILD);
             } else {
-                pattern(inout builder, in types, in env, monadic, at);
+                pattern(inout builder, in types, in env, monadic, at, testing, inout ranges);
             }
         }
         constructor_check(inout builder, in env.world, ctor);
@@ -1996,6 +2206,147 @@ fn array_instruction(
     count
 }
 
+// `$value{dest} := a[i]` on a fixed array, whose index the checker has proved
+// to be in range: a chain over the positions.
+fn element_read(
+    inout builder: B,
+    in types: Types,
+    in env: X,
+    in emitter: S,
+    inst: InstRow,
+) -> u64 {
+    let base_id = env.program.op(inst.a);
+    let arity = types.arity(emitter.func.value_ty(base_id));
+    if arity == 0 || arity > ELEMENT_ARRAY_LIMIT {
+        builder.fail(in LONG_ARRAY_READ);
+        return 0;
+    }
+    let_dest(inout builder, in types, in env, inst);
+    let scratch = builder.at();
+    let base_mark = builder.at();
+    value(inout builder, base_id);
+    let base = builder.since(base_mark);
+    let index_mark = builder.at();
+    value(inout builder, env.program.op(inc(inst.a)));
+    let index = builder.since(index_mark);
+    let mut body = tuple_get(inout builder, base, arity -% 1, arity);
+    let mut i = arity -% 1;
+    while i > 0 {
+        i = i -% 1;
+        let position = term_nat(inout builder, i);
+        let here = binary(inout builder, OP_BOOL_EQ, index, position);
+        let element = tuple_get(inout builder, base, i, arity);
+        body = ite(inout builder, here, element, body);
+    }
+    keep_term(inout builder, scratch, body);
+    let_dest_end(inout builder, in types, in env, inst);
+    1
+}
+
+// Whether the operator of a `Write` is an indexed assignment, `[]=` or `[]op=`.
+fn indexed_operator(in builder: B, op: u32) -> bool {
+    builder.names.size(op) > ARRAY_WRITE_PREFIX.len() && builder.names.byte(op, 0) == OPEN_BRACKET
+}
+
+// The new value of an element that holds `old`, assigned `stored` by the
+// operator spelled `op`.
+fn element_value(inout builder: B, op: u32, signed: bool, old: T, stored: T) -> T {
+    if spells(in builder, op, in "=") {
+        return stored;
+    }
+    let code = arith_code(in builder, op);
+    if code == NONE64 {
+        builder.fail(in "unsupported Lean compound operator on an array element");
+        return old;
+    }
+    if code == OP_MOD && signed {
+        // `x % -1` is 0, as `signed_mod` writes it.
+        let one = term_nat(inout builder, 1);
+        let minus_one = unary(inout builder, U_NEG, one);
+        let here = binary(inout builder, OP_BOOL_EQ, stored, minus_one);
+        let zero = term_nat(inout builder, 0);
+        let rest = binary(inout builder, OP_MOD, old, stored);
+        return ite(inout builder, here, zero, rest);
+    }
+    binary(inout builder, code, old, stored)
+}
+
+// `a[i] = v` or `a[i] op= v` on a fixed array at `path` below `root`: the
+// tuple is rebuilt with the position the index names replaced. `pair_id` is
+// the `(i, v)` pair. The checker records a fallible write, which the gate
+// refuses, so the index is in range and the operator cannot abort.
+fn element_write(
+    inout builder: B,
+    inout types: Types,
+    in env: X,
+    in emitter: S,
+    inst: InstRow,
+    root: u32,
+    in path: ChunkSeq[u32],
+    op: u32,
+    pair_id: u64,
+) -> u64 {
+    let root_ty = emitter.func.local_ty(root);
+    let mut array_ty = root_ty;
+    for i in 0..path.len() {
+        array_ty = field_type(inout types, in builder, in env.world, array_ty, u32_at(in path, i));
+    }
+    if array_ty == NONE32 || types.node(array_ty).kind != TyKind::Tuple {
+        builder.fail(in "Lean indexing requires a typed tuple");
+        return 0;
+    }
+    let arity = types.arity(array_ty);
+    if arity == 0 || arity > ELEMENT_ARRAY_LIMIT {
+        builder.fail(in LONG_ARRAY_WRITE);
+        return 0;
+    }
+    let local = builder.local_symbol(emitter.monadic, root);
+    let signed = signed_kind(in builder, in types, types.arg(array_ty, 0));
+    let stripped = indexed_suffix(inout builder, op);
+    let scratch = builder.at();
+    let pair_mark = builder.at();
+    value(inout builder, pair_id);
+    let pair = builder.since(pair_mark);
+    let index = tuple_get(inout builder, pair, 0, ARRAY_WRITE_PAIR);
+    let stored = tuple_get(inout builder, pair, 1, ARRAY_WRITE_PAIR);
+    let array = place_term(inout builder, inout types, in env, local, root_ty, in path, path.len());
+    let mut parts = empty();
+    for i in 0..arity {
+        let old = tuple_get(inout builder, array, i, arity);
+        let new = element_value(inout builder, stripped, signed, old, stored);
+        let position = term_nat(inout builder, i);
+        let here = binary(inout builder, OP_BOOL_EQ, index, position);
+        let part = ite(inout builder, here, new, old);
+        parts.push(part);
+    }
+    let rebuilt = tuple(inout builder, in parts);
+    let start = builder.at();
+    builder.put(rebuilt);
+    let words = builder.cut(start);
+    builder.words.truncate(scratch);
+    let_update(inout builder, inout types, in env, in emitter, root, in path, in words);
+    let_dest(inout builder, in types, in env, inst);
+    unit_tuple(inout builder);
+    let_dest_end(inout builder, in types, in env, inst);
+    2
+}
+
+// The operator after the `[]` of an indexed assignment's `op`, without its
+// final `=` when it is compound.
+fn indexed_suffix(inout builder.{names}: B, op: u32) -> u32 {
+    let size = builder.names.size(op);
+    let mut suffix: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let end = if size > inc(ARRAY_WRITE_PREFIX.len()) {
+        size -% 1
+    } else {
+        size
+    };
+    for i in ARRAY_WRITE_PREFIX.len()..end {
+        suffix.push(builder.names.byte(op, i));
+    }
+    builder.names.intern(in suffix.as_slice())
+}
+
 // Statements of instruction `inst`; returns how many.
 fn instruction(
     inout builder: B,
@@ -2020,7 +2371,17 @@ fn instruction(
     if op == Op::Bind {
         builder.w(S_LET);
         builder.w(0);
-        pattern(inout builder, in types, in env, emitter.monadic, inc(operand_at));
+        let mut ranges = take_vector[u64](inout builder.work.words);
+        pattern(
+            inout builder,
+            in types,
+            in env,
+            emitter.monadic,
+            inc(operand_at),
+            false,
+            inout ranges,
+        );
+        return_vector[u64](inout builder.work.words, sink ranges);
         builder.w(0);
         value(inout builder, env.program.op(operand_at));
         let_dest(inout builder, in types, in env, inst);
@@ -2033,6 +2394,21 @@ fn instruction(
         let root = split_place(inout builder, n32(env.program.op(operand_at)), inout path);
         let op_sym = n32(env.program.op(inc(operand_at)));
         let value_id = env.program.op(add(operand_at, 2));
+        if indexed_operator(in builder, op_sym) {
+            let statements = element_write(
+                inout builder,
+                inout types,
+                in env,
+                in emitter,
+                inst,
+                root,
+                in path,
+                op_sym,
+                value_id,
+            );
+            return_vector[u32](inout builder.work.ids, sink path);
+            return statements;
+        }
         let mark = builder.slice_len();
         if spells(in builder, op_sym, in "=") {
             value(inout builder, value_id);
@@ -2072,6 +2448,9 @@ fn instruction(
         let checked_result = 2;
         return_vector[u32](inout builder.work.ids, sink path);
         return checked_result;
+    }
+    if op == Op::Index {
+        return element_read(inout builder, in types, in env, in emitter, inst);
     }
     if op == Op::Indirect {
         return indirect(inout builder, inout types, in env, in emitter, inst);
@@ -3271,22 +3650,60 @@ fn terminator(
         if failure_arm || gap_arm {
             written_arms = inc(arm_count);
         }
+        // The patterns of the arms that hold a range.
+        let mut tested = take_vector[u64](inout builder.work.words);
+        let mut pattern_at = add(term_at, 2);
+        for m in 0..arm_count {
+            if holds_range(in env.program, pattern_at) {
+                tested.push(pattern_at);
+            }
+            pattern_at = inc(pattern_end(in env.program, pattern_at));
+        }
         builder.w(T_MATCH);
         builder.w(written_arms);
-        value(inout builder, env.program.op(term_at));
-        let mut pattern_at = add(term_at, 2);
+        let scrutinee = env.program.op(term_at);
+        if !tested.is_empty() {
+            builder.w(T_TUPLE);
+            builder.w(inc(tested.len()));
+            for k in 0..tested.len() {
+                let at = u64_at(in tested, k);
+                arm_range_test(inout builder, in types, in env, emitter.monadic, scrutinee, at);
+            }
+        }
+        value(inout builder, scrutinee);
+        pattern_at = add(term_at, 2);
         for m in 0..arm_count {
             let end = pattern_end(in env.program, pattern_at);
             let target = env.program.op(end);
             let bound = u64_at(in emitter.arms, target);
-            if bound == NONE64 {
-                pattern(inout builder, in types, in env, emitter.monadic, pattern_at);
-            } else {
-                pattern(inout builder, in types, in env, emitter.monadic, bound);
+            if !tested.is_empty() {
+                // The arm's own test must hold; the others may be either.
+                builder.w(P_TUPLE);
+                builder.w(inc(tested.len()));
+                for k in 0..tested.len() {
+                    if u64_at(in tested, k) == pattern_at {
+                        builder.w(P_BOOL);
+                        builder.w(1);
+                    } else {
+                        builder.w(P_WILD);
+                    }
+                }
             }
+            let mut ranges = take_vector[u64](inout builder.work.words);
+            pattern(
+                inout builder,
+                in types,
+                in env,
+                emitter.monadic,
+                if bound == NONE64 { pattern_at } else { bound },
+                false,
+                inout ranges,
+            );
+            return_vector[u64](inout builder.work.words, sink ranges);
             jump_block(inout builder, in env, in emitter, target, NONE64);
             pattern_at = inc(end);
         }
+        return_vector[u64](inout builder.work.words, sink tested);
         if failure_arm {
             builder.w(P_WILD);
             pure_app(inout builder);

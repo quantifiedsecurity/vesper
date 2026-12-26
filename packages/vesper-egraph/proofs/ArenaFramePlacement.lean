@@ -82,6 +82,43 @@ theorem Packed.extend (packed : Packed words slots used)
   obtain ⟨op, width, nz, aligned, room, prior⟩ := packed index slot atSlot
   exact ⟨op, width, nz, aligned, Nat.le_trans room fit, prior⟩
 
+theorem slot_alignment_valid (size a : UInt64) (nz : a ≠ 0)
+    (small : ¬stackAlign < a) (mask : a &&& (a - 1) = 0) :
+    let effective := slot_alignment size a
+    effective ≠ 0 ∧ ¬stackAlign < effective ∧ effective &&& (effective - 1) = 0 ∧
+      a.toNat ∣ effective.toNat := by
+  dsimp only
+  by_cases h1 : (16 : UInt64) ≤ size
+  · by_cases h2 : a < 16
+    · have eq : slot_alignment size a = 16 := by
+        simp [slot_alignment, Id.run, pure, h1, h2]
+      rw [eq]
+      refine ⟨by decide, by decide, by decide, ?_⟩
+      have zero : (0 : UInt64).toNat = 0 := rfl
+      have one : (1 : UInt64).toNat = 1 := rfl
+      have cap := UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp small)
+      simp [stackAlign] at cap
+      have ne : a.toNat ≠ (0 : UInt64).toNat := fun h => nz (UInt64.toNat_inj.mp h)
+      have pred := UInt64.toNat_sub_of_le a 1 (by rw [UInt64.le_iff_toNat_le]; omega)
+      have low := congrArg UInt64.toNat mask
+      rw [UInt64.toNat_and, pred] at low
+      obtain ⟨k, hk⟩ := (Nat.and_sub_one_eq_zero_iff_isPowerOfTwo (by omega : a.toNat ≠ 0)).mp low
+      have kbound : k ≤ 4 := by
+        by_cases h : k ≤ 4
+        · exact h
+        have := Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 5 ≤ k)
+        omega
+      rw [hk]
+      exact Nat.pow_dvd_pow 2 kbound
+    · have eq : slot_alignment size a = a := by
+        simp [slot_alignment, Id.run, pure, h1, h2]
+      rw [eq]
+      exact ⟨nz, small, mask, Nat.dvd_refl _⟩
+  · have eq : slot_alignment size a = a := by
+      simp [slot_alignment, Id.run, pure, h1]
+    rw [eq]
+    exact ⟨nz, small, mask, Nat.dvd_refl _⟩
+
 theorem Packed.push (packed : Packed words slots used)
     (bound : limit.toNat ≤ displacementLimit) (within : used ≤ limit)
     (cursor : slots.size = i.toNat)
@@ -91,18 +128,24 @@ theorem Packed.push (packed : Packed words slots used)
     (mask : (read_record words i).right &&& ((read_record words i).right - 1) = 0)
     (width : ¬limit < (read_record words i).left) :
     let recd := read_record words i
-    let offset := align_up used recd.right
+    let offset := align_up used (slot_alignment recd.left recd.right)
     Packed words (slots.push ⟨offset, recd.left⟩) (offset + recd.left) := by
   dsimp only
-  have cap := UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp small)
+  obtain ⟨enz, esmall, emask, edvd⟩ :=
+    slot_alignment_valid (read_record words i).left (read_record words i).right nz small mask
+  have cap := UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp esmall)
   simp [stackAlign] at cap
   have w := UInt64.le_iff_toNat_le.mp (UInt64.not_lt.mp width)
   have u := UInt64.le_iff_toNat_le.mp within
   have size : UInt64.size = 2^64 := rfl
   unfold displacementLimit UInt32.size at bound
-  obtain ⟨before, after, aligned⟩ := aligned_offset used _ nz mask (by omega)
+  obtain ⟨before, after, aligned⟩ := aligned_offset used _ enz emask (by omega)
+  have aligned_declared :
+      (align_up used (slot_alignment (read_record words i).left (read_record words i).right)).toNat %
+        (read_record words i).right.toNat = 0 :=
+    Nat.dvd_iff_mod_eq_zero.mp (Nat.dvd_trans edvd (Nat.dvd_iff_mod_eq_zero.mpr aligned))
   rw [UInt64.le_iff_toNat_le] at before
-  have bytes := UInt64.toNat_add (align_up used (read_record words i).right) (read_record words i).left
+  have bytes := UInt64.toNat_add (align_up used (slot_alignment (read_record words i).left (read_record words i).right)) (read_record words i).left
   rw [Nat.mod_eq_of_lt (by omega)] at bytes
   intro k slot found
   rw [Array.getElem?_push] at found
@@ -112,7 +155,7 @@ theorem Packed.push (packed : Packed words slots used)
     cases found
     dsimp only
     simp only [cursor, Nat.toUInt64, UInt64.ofNat_toNat]
-    refine ⟨op, trivial, nz, aligned, Nat.le_of_eq bytes.symm, ?_⟩
+    refine ⟨op, trivial, nz, aligned_declared, Nat.le_of_eq bytes.symm, ?_⟩
     intro j hj t atT
     rw [Array.getElem?_push, ite_eq_right (by omega)] at atT
     exact Nat.le_trans (packed j t atT).2.2.2.2.1 before

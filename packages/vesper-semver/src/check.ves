@@ -35,8 +35,8 @@
 //              cut by the encoder past 256 levels is [7, description, k]
 // Maps and sets are in Rust iteration order (sorted).
 use @vesper-std/core::iter::{all, any};
-use self::Q;
-use self::util::{Class, none, put, put_i64, put_text, put_u64};
+use self::{PathNode, Q};
+use self::util::{Class, put, put_i64, put_text, put_u64};
 
 // SCHEMA_VERSION and SEMANTICS_VERSION of src/lib.rs.
 const SCHEMA_VERSION: u64 = 1;
@@ -46,6 +46,8 @@ const MAX_DEPTH: u64 = 128;
 // i64::MIN and i64::MAX as u64 bit patterns.
 const I64_MIN: u64 = 9223372036854775808;
 const I64_MAX: u64 = 9223372036854775807;
+// The upper bound of the whole u64 type.
+const U64_MAX: u64 = 18446744073709551615;
 
 // Input header words.
 enum Input: _ {
@@ -253,13 +255,6 @@ enum Grade: _ {
     Exact,
 }
 
-// Issue path nodes: (parent, kind, value) words in `q.paths`.
-enum PathWord: _ {
-    Parent,
-    Kind,
-    Value,
-}
-
 // Path node kinds: a root string id, the `Side`, `.{string id}`,
 // `.parameter[{value}]` and `.result`.
 enum PathKind: _ {
@@ -367,7 +362,7 @@ fn ext_field(in w: ChunkSeq[u64], i: u64, k: u64, f: u64) -> u64 {
 
 // Binary search of a sorted (name, value) list of `m` entries of `stride`
 // words at `base`: the entry index, or none.
-fn find_sorted(in w: ChunkSeq[u64], base: u64, m: u64, stride: u64, id: u64) -> u64 {
+fn find_sorted(in w: ChunkSeq[u64], base: u64, m: u64, stride: u64, id: u64) -> Option[u64] {
     let mut lo: u64 = 0;
     let mut hi = m;
     loop {
@@ -377,7 +372,7 @@ fn find_sorted(in w: ChunkSeq[u64], base: u64, m: u64, stride: u64, id: u64) -> 
         let mid = (lo +% hi) >> 1;
         let name = at(in w, base, mid *% stride);
         if name == id {
-            return mid;
+            return Option::Some(mid);
         }
         if name < id {
             lo = mid +% 1;
@@ -385,21 +380,19 @@ fn find_sorted(in w: ChunkSeq[u64], base: u64, m: u64, stride: u64, id: u64) -> 
             hi = mid;
         }
     }
-    none()
+    Option::None
 }
 
 // `exports.get(name)`: the declaration node, or none.
-fn find_export(in w: ChunkSeq[u64], i: u64, id: u64) -> u64 {
-    let k = find_sorted(in w, (i +% Iface::FirstExport), export_count(in w, i), EXPORT_WORDS, id);
-    if k == none() {
-        none()
-    } else {
-        export_decl(in w, i, k)
+fn find_export(in w: ChunkSeq[u64], i: u64, id: u64) -> Option[u64] {
+    match find_sorted(in w, (i +% Iface::FirstExport), export_count(in w, i), EXPORT_WORDS, id) {
+        Option::Some(entry) => Option::Some(export_decl(in w, i, entry)),
+        Option::None => Option::None,
     }
 }
 
 // `external_types.get(name)`: the entry index, or none.
-fn find_ext(in w: ChunkSeq[u64], i: u64, id: u64) -> u64 {
+fn find_ext(in w: ChunkSeq[u64], i: u64, id: u64) -> Option[u64] {
     find_sorted(in w, (ext_base(in w, i) +% List::First), ext_count(in w, i), EXT_WORDS, id)
 }
 
@@ -591,48 +584,39 @@ fn subset_q(in w: ChunkSeq[u64], new: u64, old: u64) -> bool {
 
 // Output: pool text and issues.
 
-// Issue paths are built lazily, as nodes (parent, kind, value) in
-// `q.paths`, and written as text only for the issues and adapters that use
-// them.
-fn path_node(inout q.{paths}: Q, parent: u64, kind: u64, value: u64) -> u64 {
+// Issue paths are built lazily, as nodes in `q.paths`, and written as text only
+// for the issues and adapters that use them.
+fn path_node(inout q.{paths}: Q, parent: Option[u64], kind: u64, value: u64) -> u64 {
     let at = q.paths.len();
-    q.paths.push(parent);
-    q.paths.push(kind);
-    q.paths.push(value);
+    q.paths.push(PathNode { parent, kind, value });
     at
 }
 
-fn path_word(in q: Q, p: u64, k: u64) -> u64 {
-    match q.paths.try_get(p +% k) {
-        Option::Some(x) => x,
-        Option::None => 0,
-    }
-}
-
 fn put_path(inout q: Q, in w: ChunkSeq[u64], in t: Slice[u8], p: u64) {
-    let parent = path_word(in q, p, PathWord::Parent);
-    let kind = path_word(in q, p, PathWord::Kind);
-    let value = path_word(in q, p, PathWord::Value);
-    if parent != none() {
-        put_path(inout q, in w, in t, parent);
-    }
-    if kind == PathKind::Root {
-        put_text(inout q.pool, in t, str_off(in w, value), str_len(in w, value));
-    } else if kind == PathKind::Side {
-        if value == Side::Old {
-            put(inout q.pool, "old");
-        } else {
-            put(inout q.pool, "new");
+    if let Option::Some(node) = q.paths.try_get(p) {
+        let kind = node.kind;
+        let value = node.value;
+        if let Option::Some(parent) = node.parent {
+            put_path(inout q, in w, in t, parent);
         }
-    } else if kind == PathKind::Field {
-        put(inout q.pool, ".");
-        put_text(inout q.pool, in t, str_off(in w, value), str_len(in w, value));
-    } else if kind == PathKind::Parameter {
-        put(inout q.pool, ".parameter[");
-        put_u64(inout q.pool, value);
-        put(inout q.pool, "]");
-    } else {
-        put(inout q.pool, ".result");
+        if kind == PathKind::Root {
+            put_text(inout q.pool, in t, str_off(in w, value), str_len(in w, value));
+        } else if kind == PathKind::Side {
+            if value == Side::Old {
+                put(inout q.pool, "old");
+            } else {
+                put(inout q.pool, "new");
+            }
+        } else if kind == PathKind::Field {
+            put(inout q.pool, ".");
+            put_text(inout q.pool, in t, str_off(in w, value), str_len(in w, value));
+        } else if kind == PathKind::Parameter {
+            put(inout q.pool, ".parameter[");
+            put_u64(inout q.pool, value);
+            put(inout q.pool, "]");
+        } else {
+            put(inout q.pool, ".result");
+        }
     }
 }
 
@@ -795,62 +779,74 @@ fn has_unsupported(in q: Q) -> bool {
     false
 }
 
+// The declaration an export lookup found, when it declares a nominal type.
+fn nominal_export(in w: ChunkSeq[u64], found: Option[u64]) -> Option[u64] {
+    match found {
+        Option::Some(d) => if is_nominal(in w, d) {
+            found
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
 // `type_mode`: the modal kind of a type, or none.
-fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> u64 {
+fn type_mode(in w: ChunkSeq[u64], i: u64, ty: u64, g: u64, depth: u64) -> Option[u64] {
     if depth > MAX_DEPTH {
-        return none();
+        return Option::None;
     }
     let tag = at(in w, ty, Ty::Tag);
     if tag == TypeTag::Primitive {
         if at(in w, ty, Ty::Name) == Prim::String {
-            Mode::Affine
+            Option::Some(Mode::Affine)
         } else {
-            Mode::Copy
+            Option::Some(Mode::Copy)
         }
     } else if tag == TypeTag::I64Range || tag == TypeTag::U64Range {
-        Mode::Copy
+        Option::Some(Mode::Copy)
     } else if tag == TypeTag::Parameter {
         let index = at(in w, ty, Ty::Index);
         if index < gen_count(in w, g) && gen_kind(in w, g, index) == GenKind::Type {
-            gen_value(in w, g, index)
+            Option::Some(gen_value(in w, g, index))
         } else {
-            none()
+            Option::None
         }
     } else if tag == TypeTag::Function {
-        fn_mode(in w, at(in w, ty, Ty::Function))
+        Option::Some(fn_mode(in w, at(in w, ty, Ty::Function)))
     } else if tag == TypeTag::Tuple {
         let mut m: u64 = Mode::Copy;
         for k in 0..at(in w, ty, Ty::ElementCount) {
-            let n = type_mode(in w, i, at(in w, ty, Ty::FirstElement +% k), g, (depth +% 1));
-            if n == none() {
-                return none();
+            match type_mode(in w, i, at(in w, ty, Ty::FirstElement +% k), g, (depth +% 1)) {
+                Option::Some(n) => m = max_mode(m, n),
+                Option::None => return Option::None,
             }
-            m = max_mode(m, n);
         }
-        m
+        Option::Some(m)
     } else if tag == TypeTag::Named {
         let name = at(in w, ty, Ty::Name);
         let d = find_export(in w, i, name);
         let mut m: u64 = Mode::Copy;
-        if d != none() && is_nominal(in w, d) {
-            m = at(in w, d, Decl::Mode);
-        } else {
-            let e = find_ext(in w, i, name);
-            if e == none() {
-                return none();
-            }
-            m = ext_field(in w, i, e, Ext::Mode);
+        match nominal_export(in w, d) {
+            Option::Some(decl) => {
+                m = at(in w, decl, Decl::Mode);
+            },
+            Option::None => {
+                match find_ext(in w, i, name) {
+                    Option::Some(e) => m = ext_field(in w, i, e, Ext::Mode),
+                    Option::None => return Option::None,
+                }
+            },
         }
         for k in 0..at(in w, ty, Ty::ArgCount) {
-            let n = type_mode(in w, i, at(in w, ty, Ty::FirstArg +% k), g, (depth +% 1));
-            if n == none() {
-                return none();
+            match type_mode(in w, i, at(in w, ty, Ty::FirstArg +% k), g, (depth +% 1)) {
+                Option::Some(n) => m = max_mode(m, n),
+                Option::None => return Option::None,
             }
-            m = max_mode(m, n);
         }
-        m
+        Option::Some(m)
     } else {
-        none()
+        Option::None
     }
 }
 
@@ -887,19 +883,15 @@ fn validate_type(
     } else if tag == TypeTag::Named {
         let name = at(in w, ty, Ty::Name);
         let n = at(in w, ty, Ty::ArgCount);
-        let d = find_export(in w, i, name);
-        let nominal = d != none() && is_nominal(in w, d);
-        let arity = if nominal {
-            gen_count(in w, at(in w, d, Decl::Generics))
-        } else {
-            let e = find_ext(in w, i, name);
-            if e == none() {
-                none()
-            } else {
-                ext_field(in w, i, e, Ext::Arity)
-            }
+        let nominal = nominal_export(in w, find_export(in w, i, name));
+        let arity = match nominal {
+            Option::Some(d) => Option::Some(gen_count(in w, at(in w, d, Decl::Generics))),
+            Option::None => match find_ext(in w, i, name) {
+                Option::Some(e) => Option::Some(ext_field(in w, i, e, Ext::Arity)),
+                Option::None => Option::None,
+            },
         };
-        if arity != n {
+        if arity != Option::Some(n) {
             unsupported_text(
                 inout q,
                 in w,
@@ -909,7 +901,7 @@ fn validate_type(
                 name,
             );
         }
-        if nominal {
+        if let Option::Some(d) = nominal {
             let ps = at(in w, d, Decl::Generics);
             let pn = gen_count(in w, ps);
             for k in 0..n {
@@ -918,9 +910,14 @@ fn validate_type(
                 }
                 let arg = at(in w, ty, Ty::FirstArg +% k);
                 if gen_kind(in w, ps, k) == GenKind::Type {
-                    let m = type_mode(in w, i, arg, g, 0);
-                    if m != none() && m > gen_value(in w, ps, k) {
-                        unsupported(inout q, path, "nominal type argument exceeds its modal bound");
+                    if let Option::Some(m) = type_mode(in w, i, arg, g, 0) {
+                        if m > gen_value(in w, ps, k) {
+                            unsupported(
+                                inout q,
+                                path,
+                                "nominal type argument exceeds its modal bound",
+                            );
+                        }
                     }
                 } else {
                     unsupported(
@@ -1010,9 +1007,10 @@ fn validate_function(
         }
     }
     validate_type(inout q, in w, in t, i, fn_result(in w, f), g, path, depth +% 1);
-    let kind = type_mode(in w, i, fn_result(in w, f), g, 0);
-    if kind != none() && kind > fn_result_mode(in w, f) {
-        unsupported(inout q, path, "exported return mode weakens the result type's modal kind");
+    if let Option::Some(kind) = type_mode(in w, i, fn_result(in w, f), g, 0) {
+        if kind > fn_result_mode(in w, f) {
+            unsupported(inout q, path, "exported return mode weakens the result type's modal kind");
+        }
     }
     // Capability identities of this function, above `base` in `seen`.
     let base = q.seen.len();
@@ -1042,13 +1040,17 @@ fn validate_function(
         if !fresh {
             unsupported(inout q, path, "capability identities must be nonempty and unique");
         }
-        let d = find_export(in w, i, cap_effect(in w, c));
-        if d != none()
-            && at(in w, d, Decl::Tag) == DeclTag::Effect
-            && (cap_resumption(in w, c) != at(in w, d, Decl::Resumption)
-                || cap_arg_count(in w, c) != gen_count(in w, at(in w, d, Decl::Generics)))
-        {
-            unsupported(inout q, path, "capability disagrees with its exported effect declaration");
+        if let Option::Some(d) = find_export(in w, i, cap_effect(in w, c)) {
+            if at(in w, d, Decl::Tag) == DeclTag::Effect
+                && (cap_resumption(in w, c) != at(in w, d, Decl::Resumption)
+                    || cap_arg_count(in w, c) != gen_count(in w, at(in w, d, Decl::Generics)))
+            {
+                unsupported(
+                    inout q,
+                    path,
+                    "capability disagrees with its exported effect declaration",
+                );
+            }
         }
         for j in 0..cap_arg_count(in w, c) {
             validate_type(inout q, in w, in t, i, cap_arg(in w, c, j), g, path, (depth +% 1));
@@ -1065,7 +1067,7 @@ fn validate_function(
 
 // `side` is a `Side`.
 fn validate(inout q: Q, in w: ChunkSeq[u64], in t: Slice[u8], i: u64, side: u64) {
-    let spath = path_node(inout q, none(), PathKind::Side, side);
+    let spath = path_node(inout q, Option::None, PathKind::Side, side);
     if at(in w, i, Iface::Semantics) != SEMANTICS_VERSION {
         unsupported(inout q, spath, "unsupported language-semantics version");
     }
@@ -1074,7 +1076,7 @@ fn validate(inout q: Q, in w: ChunkSeq[u64], in t: Slice[u8], i: u64, side: u64)
     }
     for k in 0..ext_count(in w, i) {
         let name = ext_field(in w, i, k, Ext::Name);
-        if str_empty(in w, name) || find_export(in w, i, name) != none() {
+        if str_empty(in w, name) || find_export(in w, i, name) != Option::None {
             unsupported(inout q, spath, "invalid or conflicting external type identity");
         }
     }
@@ -1083,7 +1085,7 @@ fn validate(inout q: Q, in w: ChunkSeq[u64], in t: Slice[u8], i: u64, side: u64)
         if str_empty(in w, name) {
             unsupported(inout q, spath, "empty export identity");
         }
-        let path = path_node(inout q, spath, PathKind::Field, name);
+        let path = path_node(inout q, Option::Some(spath), PathKind::Field, name);
         let d = export_decl(in w, i, k);
         let tag = at(in w, d, Decl::Tag);
         if tag == DeclTag::Function {
@@ -1171,7 +1173,7 @@ fn generic_bounds(inout q.{found, pool}: Q, in w: ChunkSeq[u64], path: u64, a: u
 fn u64_bounds(in w: ChunkSeq[u64], ty: u64) -> (bool, u64, u64) {
     let tag = at(in w, ty, Ty::Tag);
     if tag == TypeTag::Primitive && at(in w, ty, Ty::Name) == Prim::U64 {
-        (true, 0, none())
+        (true, 0, U64_MAX)
     } else if tag == TypeTag::U64Range && at(in w, ty, Ty::Min) <= at(in w, ty, Ty::Max) {
         (true, at(in w, ty, Ty::Min), at(in w, ty, Ty::Max))
     } else {
@@ -1298,7 +1300,7 @@ fn function(
         }
         let old = fn_param(in w, a, index);
         let new = fn_param(in w, b, index);
-        let xpath = path_node(inout q, path, PathKind::Parameter, index);
+        let xpath = path_node(inout q, Option::Some(path), PathKind::Parameter, index);
         let old_pass = at(in w, old, Param::Pass);
         let new_pass = at(in w, new, Param::Pass);
         let narrowed = subset_q(
@@ -1388,7 +1390,7 @@ fn function(
             "Discard or duplicate a returned value as permitted by the old return mode.",
         );
     }
-    let rpath = path_node(inout q, path, PathKind::Result, 0);
+    let rpath = path_node(inout q, Option::Some(path), PathKind::Result, 0);
     let br = fn_result(in w, b);
     let ar = fn_result(in w, a);
     if !subtype(inout q, in w, in t, br, ar, rpath, depth +% 1) {
@@ -1470,15 +1472,15 @@ fn function(
     }
     for k in 0..cap_count(in w, eb) {
         let n = cap_at(in w, eb, k);
-        let mut o = none();
+        let mut old: Option[u64] = Option::None;
         for j in 0..cap_count(in w, ea) {
             let c = cap_at(in w, ea, j);
             if same_capability(in w, c, n) {
-                o = c;
+                old = Option::Some(c);
                 break;
             }
         }
-        if o != none() {
+        if let Option::Some(o) = old {
             if cap_grade(in w, o) != cap_grade(in w, n) {
                 breaking(
                     inout q,
@@ -1572,7 +1574,7 @@ fn subtype(
         return true;
     }
     if a == TypeTag::Primitive && at(in w, sub, Ty::Name) == Prim::U64 && b == TypeTag::U64Range {
-        return at(in w, sup, Ty::Min) == 0 && at(in w, sup, Ty::Max) == none();
+        return at(in w, sup, Ty::Min) == 0 && at(in w, sup, Ty::Max) == U64_MAX;
     }
     if a == TypeTag::Function && b == TypeTag::Function {
         let before = issue_count(in q);
@@ -1619,12 +1621,10 @@ fn entry_value(in w: ChunkSeq[u64], d: u64, k: u64) -> u64 {
     at(in w, d, (Decl::FirstEntry + 1) +% k *% ENTRY_WORDS)
 }
 
-fn find_entry(in w: ChunkSeq[u64], d: u64, id: u64) -> u64 {
-    let k = find_sorted(in w, (d +% Decl::FirstEntry), entry_count(in w, d), ENTRY_WORDS, id);
-    if k == none() {
-        none()
-    } else {
-        entry_value(in w, d, k)
+fn find_entry(in w: ChunkSeq[u64], d: u64, id: u64) -> Option[u64] {
+    match find_sorted(in w, (d +% Decl::FirstEntry), entry_count(in w, d), ENTRY_WORDS, id) {
+        Option::Some(entry) => Option::Some(entry_value(in w, d, entry)),
+        Option::None => Option::None,
     }
 }
 
@@ -1716,7 +1716,7 @@ fn declaration(
         }
         for k in 0..entry_count(in w, a) {
             let name = entry_name(in w, a, k);
-            if find_entry(in w, b, name) != entry_value(in w, a, k) {
+            if find_entry(in w, b, name) != Option::Some(entry_value(in w, a, k)) {
                 breaking(
                     inout q,
                     path,
@@ -1728,7 +1728,7 @@ fn declaration(
         }
         for k in 0..entry_count(in w, b) {
             let name = entry_name(in w, b, k);
-            if find_entry(in w, a, name) == none() {
+            if find_entry(in w, a, name) == Option::None {
                 if !ao {
                     breaking(
                         inout q,
@@ -1739,26 +1739,31 @@ fn declaration(
                     );
                 }
                 let payload = entry_value(in w, b, k);
-                let mut m: u64 = Mode::Copy;
+                let mut widest: Option[u64] = Option::Some(Mode::Copy);
                 for x in 0..word(in w.as_slice(), payload) {
-                    let n = type_mode(in w, new_i, at(in w, payload, List::First +% x), ag, 0);
-                    if n == none() {
-                        m = none();
+                    let added = type_mode(in w, new_i, at(in w, payload, List::First +% x), ag, 0);
+                    let (Option::Some(n), Option::Some(m)) = (added, widest) else {
+                        widest = Option::None;
                         break;
-                    }
-                    m = max_mode(m, n);
+                    };
+                    widest = Option::Some(max_mode(m, n));
                 }
-                if m == none() {
-                    unsupported(inout q, path, "cannot establish the added payload's modal kind");
-                } else if m > am {
-                    let vpath = path_node(inout q, path, PathKind::Field, name);
-                    breaking(
+                match widest {
+                    Option::None => unsupported(
                         inout q,
-                        vpath,
-                        "SV-Enum-Open",
-                        "added payload exceeds the old enum kind",
-                        "An old wildcard arm discards an unknown variant containing a linear obligation.",
-                    );
+                        path,
+                        "cannot establish the added payload's modal kind",
+                    ),
+                    Option::Some(m) => if m > am {
+                        let vpath = path_node(inout q, Option::Some(path), PathKind::Field, name);
+                        breaking(
+                            inout q,
+                            vpath,
+                            "SV-Enum-Open",
+                            "added payload exceeds the old enum kind",
+                            "An old wildcard arm discards an unknown variant containing a linear obligation.",
+                        );
+                    },
                 }
             }
         }
@@ -1807,8 +1812,8 @@ fn declaration(
         for k in 0..n {
             let name = entry_name(in w, a, k);
             let new = find_entry(in w, b, name);
-            if new != none() && new != entry_value(in w, a, k) {
-                let vpath = path_node(inout q, path, PathKind::Field, name);
+            if new != Option::None && new != Option::Some(entry_value(in w, a, k)) {
+                let vpath = path_node(inout q, Option::Some(path), PathKind::Field, name);
                 breaking(
                     inout q,
                     vpath,
@@ -1828,7 +1833,7 @@ fn new_q() -> Q {
         adapters: ChunkSeq::new[u64](),
         pool: ChunkSeq::new[u8](),
         seen: ChunkSeq::new[u64](),
-        paths: ChunkSeq::new[u64](),
+        paths: ChunkSeq::new[PathNode](),
         found: ChunkSeq::new[u64](),
         adapts: ChunkSeq::new[u64](),
     }
@@ -1863,14 +1868,14 @@ fn holds_part(
     true
 }
 
-// Where the export name `id` marks a conformance for every type, or `none()`.
-fn blanket_mark(in w: ChunkSeq[u64], in t: Slice[u8], id: u64) -> u64 {
+// Where the export name `id` marks a conformance for every type, if it does.
+fn blanket_mark(in w: ChunkSeq[u64], in t: Slice[u8], id: u64) -> Option[u64] {
     for from in 0..str_len(in w, id) {
         if holds_part(in w, in t, id, from, in BLANKET_CONFORMANCE.as_bytes()) {
-            return from;
+            return Option::Some(from);
         }
     }
-    none()
+    Option::None
 }
 
 // Whether export `other` is the trait that the conformance for every type
@@ -1900,32 +1905,39 @@ fn is_trait_of(in w: ChunkSeq[u64], in t: Slice[u8], other: u64, name: u64, mark
 // A conformance for every type added for a trait that a caller may already
 // implement. One for a trait that is new in the same release clashes with
 // nothing.
-fn added_blankets(inout q: Q, in w: ChunkSeq[u64], in t: Slice[u8], old: u64, new: u64) {
+fn added_blankets(
+    inout q.{found, paths, pool}: Q,
+    in w: ChunkSeq[u64],
+    in t: Slice[u8],
+    old: u64,
+    new: u64,
+) {
     for k in 0..export_count(in w, new) {
         let name = export_name(in w, new, k);
-        let mark = blanket_mark(in w, in t, name);
-        if mark == none() || find_export(in w, old, name) != none() {
-            continue;
-        }
-        let mut new_trait = false;
-        for j in 0..export_count(in w, new) {
-            let other = export_name(in w, new, j);
-            if is_trait_of(in w, in t, other, name, mark)
-                && find_export(in w, old, other) == none()
-            {
-                new_trait = true;
-                break;
+        if let Option::Some(mark) = blanket_mark(in w, in t, name) {
+            if find_export(in w, old, name) != Option::None {
+                continue;
             }
-        }
-        if !new_trait {
-            let path = path_node(inout q, none(), PathKind::Root, name);
-            breaking(
-                inout q,
-                path,
-                "SV-Signature",
-                "conformance for every type added",
-                "A caller's own conformance to the trait clashes with it.",
-            );
+            let mut new_trait = false;
+            for j in 0..export_count(in w, new) {
+                let other = export_name(in w, new, j);
+                if is_trait_of(in w, in t, other, name, mark)
+                    && find_export(in w, old, other) == Option::None
+                {
+                    new_trait = true;
+                    break;
+                }
+            }
+            if !new_trait {
+                let path = path_node(inout q, Option::None, PathKind::Root, name);
+                breaking(
+                    inout q,
+                    path,
+                    "SV-Signature",
+                    "conformance for every type added",
+                    "A caller's own conformance to the trait clashes with it.",
+                );
+            }
         }
     }
 }
@@ -1941,26 +1953,25 @@ pub fn compare_q(in ws: Slice[u64], in t: Slice[u8]) -> Q {
     validate(inout q, in w, in t, new, Side::New);
     for k in 0..ext_count(in w, old) {
         let name = ext_field(in w, old, k, Ext::Name);
-        let e = find_ext(in w, new, name);
-        if e != none()
-            && (ext_field(in w, new, e, Ext::Arity) != ext_field(in w, old, k, Ext::Arity)
-                || ext_field(in w, new, e, Ext::Mode) > ext_field(in w, old, k, Ext::Mode))
-        {
-            let path = path_node(inout q, none(), PathKind::Root, name);
-            breaking(
-                inout q,
-                path,
-                "SV-Nominal",
-                "referenced external type contract became stricter",
-                "A caller relies on the old nominal type's arity or discard/copy permissions.",
-            );
+        if let Option::Some(e) = find_ext(in w, new, name) {
+            if ext_field(in w, new, e, Ext::Arity) != ext_field(in w, old, k, Ext::Arity)
+                || ext_field(in w, new, e, Ext::Mode) > ext_field(in w, old, k, Ext::Mode)
+            {
+                let path = path_node(inout q, Option::None, PathKind::Root, name);
+                breaking(
+                    inout q,
+                    path,
+                    "SV-Nominal",
+                    "referenced external type contract became stricter",
+                    "A caller relies on the old nominal type's arity or discard/copy permissions.",
+                );
+            }
         }
     }
     for k in 0..export_count(in w, old) {
         let name = export_name(in w, old, k);
-        let path = path_node(inout q, none(), PathKind::Root, name);
-        let after = find_export(in w, new, name);
-        if after != none() {
+        let path = path_node(inout q, Option::None, PathKind::Root, name);
+        if let Option::Some(after) = find_export(in w, new, name) {
             declaration(inout q, in w, in t, new, path, export_decl(in w, old, k), after);
         } else {
             breaking(

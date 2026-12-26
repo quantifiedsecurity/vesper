@@ -1,0 +1,669 @@
+//! Compound assignments on locals, `inout` parameters, struct fields and array
+//! elements: the values they store, and the errors a checked one raises before
+//! it stores anything. The exit status is the number of the first case that
+//! fails, or 0.
+
+const LOCAL_CASE: i32 = 1;
+const PARAM_CASE: i32 = 2;
+const PARAM_ERROR_CASE: i32 = 3;
+const DIVISION_CASE: i32 = 4;
+const SHIFT_CASE: i32 = 5;
+const SHIFT_ERROR_CASE: i32 = 6;
+const LOCAL_FIELD_CASE: i32 = 7;
+const FIELD_CASE: i32 = 8;
+const FIELD_ERROR_CASE: i32 = 9;
+const ARRAY_CASE: i32 = 10;
+const ARRAY_ERROR_CASE: i32 = 11;
+const FLOAT_CASE: i32 = 12;
+const WIDE_CASE: i32 = 13;
+const WIDE_ERROR_CASE: i32 = 14;
+
+const I64_MIN: i64 = -9223372036854775808;
+const I64_MAX: i64 = 9223372036854775807;
+const I128_MIN: i128 = -170141183460469231731687303715884105728;
+const U128_MAX: u128 = 340282366920938463463374607431768211455;
+
+// What a handled operation did.
+const NO_ERROR: u64 = 0;
+const OVERFLOW: u64 = 1;
+const DIVIDE_BY_ZERO: u64 = 2;
+const OUT_OF_BOUNDS: u64 = 3;
+const OTHER_ERROR: u64 = 4;
+
+struct Pair {
+    a: i64,
+    b: u8,
+}
+
+struct Nested {
+    inner: Pair,
+    c: i32,
+}
+
+struct Wide {
+    a: u128,
+    b: i128,
+}
+
+struct Held {
+    count: u32,
+    items: ChunkSeq[u64],
+}
+
+struct Real {
+    x: f64,
+    y: f32,
+}
+
+fn add(inout x: i64, v: i64) eff [Fail[ArithOverflow]] {
+    x += v;
+}
+
+fn subtract(inout x: u8, v: u8) eff [Fail[ArithOverflow]] {
+    x -= v;
+}
+
+fn multiply(inout x: i32, v: i32) eff [Fail[ArithOverflow]] {
+    x *= v;
+}
+
+fn divide(inout x: i64, v: i64) eff [Fail[RuntimeError], Fail[ArithOverflow]] {
+    x /= v;
+}
+
+fn remainder(inout x: i64, v: i64) eff [Fail[RuntimeError]] {
+    x %= v;
+}
+
+fn divide_unsigned(inout x: u16, v: u16) eff [Fail[RuntimeError]] {
+    x /= v;
+}
+
+fn shift_left(inout x: u32, n: u32) eff [Fail[ArithOverflow]] {
+    x <<= n;
+}
+
+fn shift_right(inout x: i16, n: i64) eff [Fail[ArithOverflow]] {
+    x >>= n;
+}
+
+fn shift_by_wide(inout x: u64, n: u128) eff [Fail[ArithOverflow]] {
+    x <<= n;
+}
+
+// Amounts the checker proves in range.
+fn shift_proven(inout x: u64, n: u32) {
+    x <<= n & 63;
+    x >>= 1;
+}
+
+fn bits(inout x: u32, v: u32) {
+    x &= v;
+    x |= 1;
+    x ^= 3;
+}
+
+fn overflow_add(start: i64, v: i64) -> bool {
+    let mut x = start;
+    let raised = handle Fail[ArithOverflow] in {
+        add(inout x, v);
+        false
+    } with {
+        return value => value,
+        raise(e, resume) => true,
+    };
+    raised && x == start
+}
+
+fn overflow_subtract(start: u8, v: u8) -> bool {
+    let mut x = start;
+    let raised = handle Fail[ArithOverflow] in {
+        subtract(inout x, v);
+        false
+    } with {
+        return value => value,
+        raise(e, resume) => true,
+    };
+    raised && x == start
+}
+
+fn overflow_multiply(start: i32, v: i32) -> bool {
+    let mut x = start;
+    let raised = handle Fail[ArithOverflow] in {
+        multiply(inout x, v);
+        false
+    } with {
+        return value => value,
+        raise(e, resume) => true,
+    };
+    raised && x == start
+}
+
+// How `x /= v` (or `x %= v`) ends.
+fn runtime_error(e: RuntimeError) -> u64 {
+    match e {
+        RuntimeError::DivisionByZero => DIVIDE_BY_ZERO,
+        RuntimeError::IndexOutOfBounds => OUT_OF_BOUNDS,
+        _ => OTHER_ERROR,
+    }
+}
+
+fn division(start: i64, v: i64) -> u64 {
+    let mut x = start;
+    let code = handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            divide(inout x, v);
+            NO_ERROR
+        } with {
+            return value => value,
+            raise(e, resume) => runtime_error(e),
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => OVERFLOW,
+    };
+    if code != NO_ERROR && x != start {
+        OTHER_ERROR
+    } else {
+        code
+    }
+}
+
+fn remainder_of(start: i64, v: i64) -> i64 {
+    let mut x = start;
+    handle Fail[RuntimeError] in {
+        remainder(inout x, v);
+        x
+    } with {
+        return value => value,
+        raise(e, resume) => I64_MAX,
+    }
+}
+
+fn unsigned_division(start: u16, v: u16) -> u16 {
+    let mut x = start;
+    handle Fail[RuntimeError] in {
+        divide_unsigned(inout x, v);
+        x
+    } with {
+        return value => value,
+        raise(e, resume) => 0,
+    }
+}
+
+fn locals() -> bool {
+    handle Fail[ArithOverflow] in {
+        let mut x: i64 = 40;
+        x += 2;
+        x -= 50;
+        x *= -3;
+        let mut n: u8 = 200;
+        n += 55;
+        let mut s: u32 = 1;
+        s <<= 31u32;
+        s >>= 30u32;
+        let mut t: i8 = -128;
+        t >>= 7u32;
+        x == 24 && n == 255 && s == 2 && t == -1
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn params() -> bool {
+    handle Fail[ArithOverflow] in {
+        let mut x: i64 = I64_MAX - 1;
+        add(inout x, 1);
+        let mut y: u8 = 7;
+        subtract(inout y, 7);
+        let mut z: i32 = -46340;
+        multiply(inout z, 46340);
+        let mut w: u32 = 13;
+        bits(inout w, 6);
+        x == I64_MAX && y == 0 && z == -2147395600 && w == 6
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn param_errors() -> bool {
+    overflow_add(I64_MAX, 1)
+        && overflow_add(I64_MIN, -1)
+        && overflow_subtract(1, 2)
+        && overflow_multiply(65536, 32768)
+        && overflow_multiply(-65536, 65536)
+}
+
+fn divisions() -> bool {
+    division(100, 7) == NO_ERROR
+        && division(100, 0) == DIVIDE_BY_ZERO
+        && division(I64_MIN, -1) == OVERFLOW
+        && remainder_of(-100, 7) == -2
+        && remainder_of(100, 0) == I64_MAX
+        && remainder_of(I64_MIN, -1) == 0
+        && unsigned_division(60000, 7) == 8571
+        && unsigned_division(60000, 0) == 0
+}
+
+fn shifts() -> bool {
+    handle Fail[ArithOverflow] in {
+        let mut a: u32 = 3;
+        shift_left(inout a, 31);
+        let mut b: i16 = -1000;
+        shift_right(inout b, 3);
+        let mut c: u64 = 5;
+        shift_by_wide(inout c, 62);
+        let mut d: u64 = 9;
+        shift_proven(inout d, 4);
+        a == 2147483648 && b == -125 && c == 4611686018427387904 && d == 72
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn left_raises(n: u32) -> bool {
+    let mut x: u32 = 5;
+    let raised = handle Fail[ArithOverflow] in {
+        shift_left(inout x, n);
+        false
+    } with {
+        return value => value,
+        raise(e, resume) => true,
+    };
+    raised && x == 5
+}
+
+fn right_raises(n: i64) -> bool {
+    let mut x: i16 = 5;
+    let raised = handle Fail[ArithOverflow] in {
+        shift_right(inout x, n);
+        false
+    } with {
+        return value => value,
+        raise(e, resume) => true,
+    };
+    raised && x == 5
+}
+
+fn wide_amount_raises(n: u128) -> bool {
+    let mut x: u64 = 5;
+    let raised = handle Fail[ArithOverflow] in {
+        shift_by_wide(inout x, n);
+        false
+    } with {
+        return value => value,
+        raise(e, resume) => true,
+    };
+    raised && x == 5
+}
+
+fn shift_errors() -> bool {
+    left_raises(32)
+        && left_raises(4294967295)
+        && right_raises(16)
+        && right_raises(-1)
+        && wide_amount_raises(64)
+        && wide_amount_raises(18446744073709551617)
+}
+
+// Fields of a local that is split into words.
+fn local_fields() -> bool {
+    handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            let mut p = Pair { a: 10, b: 4 };
+            p.a += 5;
+            p.a <<= 2u32;
+            p.a /= 6;
+            p.b *= 63;
+            p.b >>= 2u32;
+            p.b %= 40;
+            let mut n = Nested { inner: Pair { a: -7, b: 1 }, c: 6 };
+            n.inner.a -= 3;
+            n.inner.b <<= 7u32;
+            n.c ^= 5;
+            p.a == 10 && p.b == 23 && n.inner.a == -10 && n.inner.b == 128 && n.c == 3
+        } with {
+            return value => value,
+            raise(e, resume) => false,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn pair_fields(inout p: Pair, v: i64, n: u32) eff [Fail[ArithOverflow]] {
+    p.a += v;
+    p.b <<= n;
+}
+
+fn nested_fields(inout n: Nested, v: i32, d: i64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    n.c *= v;
+    n.inner.a /= d;
+    n.inner.b %= 10;
+    n.inner.b |= 64;
+}
+
+fn held_fields(inout h: Held, v: u32) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    h.count -= v;
+    h.count /= v;
+    h.count &= 6;
+}
+
+fn fields() -> bool {
+    handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            let mut p = Pair { a: 100, b: 3 };
+            pair_fields(inout p, -1, 6);
+            let mut n = Nested { inner: Pair { a: 90, b: 25 }, c: -4 };
+            nested_fields(inout n, 3, -4);
+            let mut h = Held { count: 50, items: ChunkSeq::new[u64]() };
+            held_fields(inout h, 5);
+            p.a == 99
+                && p.b == 192
+                && n.c == -12
+                && n.inner.a == -22
+                && n.inner.b == 69
+                && h.count == 0
+                && h.items.len() == 0
+        } with {
+            return value => value,
+            raise(e, resume) => false,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn pair_add_raises(v: i64, n: u32) -> bool {
+    let mut p = Pair { a: I64_MAX, b: 3 };
+    let raised = handle Fail[ArithOverflow] in {
+        pair_fields(inout p, v, n);
+        false
+    } with {
+        return value => value,
+        raise(e, resume) => true,
+    };
+    raised && p.a == I64_MAX && p.b == 3
+}
+
+fn pair_shift_raises(n: u32) -> bool {
+    let mut p = Pair { a: 1, b: 3 };
+    let raised = handle Fail[ArithOverflow] in {
+        pair_fields(inout p, 1, n);
+        false
+    } with {
+        return value => value,
+        raise(e, resume) => true,
+    };
+    raised && p.a == 2 && p.b == 3
+}
+
+fn nested_divide_raises() -> bool {
+    let mut n = Nested { inner: Pair { a: 90, b: 25 }, c: 2 };
+    let code = handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            nested_fields(inout n, 3, 0);
+            NO_ERROR
+        } with {
+            return value => value,
+            raise(e, resume) => runtime_error(e),
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => OVERFLOW,
+    };
+    code == DIVIDE_BY_ZERO && n.c == 6 && n.inner.a == 90
+}
+
+fn field_errors() -> bool {
+    pair_add_raises(1, 0) && pair_shift_raises(8) && nested_divide_raises()
+}
+
+fn element_add(inout a: [u64; 3], i: u64, v: u64) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    a[i] += v;
+}
+
+fn element_divide(inout a: [i32; 3], i: u64, v: i32) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    a[i] /= v;
+}
+
+fn element_remainder(inout a: [i32; 3], i: u64, v: i32) eff [Fail[RuntimeError]] {
+    a[i] %= v;
+}
+
+fn element_shift(inout a: [u8; 3], i: u64, n: u128) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    a[i] <<= n;
+}
+
+fn element_bits(inout a: [u16; 3], i: u64, v: u16) eff [Fail[RuntimeError]] {
+    a[i] |= v;
+    a[i] &= 1023;
+    a[i] ^= 5;
+}
+
+fn arrays() -> bool {
+    handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            let mut a: [u64; 3] = [1, 2, 3];
+            element_add(inout a, 1, 40);
+            let mut b: [i32; 3] = [-100, 100, 17];
+            element_divide(inout b, 0, 7);
+            element_remainder(inout b, 1, -7);
+            let mut c: [u8; 3] = [1, 2, 255];
+            element_shift(inout c, 2, 4);
+            let mut d: [u16; 3] = [2048, 7, 0];
+            element_bits(inout d, 0, 9);
+            let mut e: [i64; 2] = [-64, 5];
+            e[0] >>= 3u32;
+            e[1] <<= 2u32;
+            a[0] == 1
+                && a[1] == 42
+                && b[0] == -14
+                && b[1] == 2
+                && c[2] == 240
+                && d[0] == 12
+                && e[0] == -8
+                && e[1] == 20
+        } with {
+            return value => value,
+            raise(e, resume) => false,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn element_division(i: u64, v: i32) -> u64 {
+    let mut a: [i32; 3] = [-2147483648, 8, 9];
+    let code = handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            element_divide(inout a, i, v);
+            NO_ERROR
+        } with {
+            return value => value,
+            raise(e, resume) => runtime_error(e),
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => OVERFLOW,
+    };
+    if code != NO_ERROR && (a[0] != -2147483648 || a[1] != 8 || a[2] != 9) {
+        OTHER_ERROR
+    } else {
+        code
+    }
+}
+
+fn element_shift_code(i: u64, n: u128) -> u64 {
+    let mut a: [u8; 3] = [1, 2, 3];
+    handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            element_shift(inout a, i, n);
+            NO_ERROR
+        } with {
+            return value => value,
+            raise(e, resume) => runtime_error(e),
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => OVERFLOW,
+    }
+}
+
+fn element_add_overflows() -> bool {
+    let mut a: [u64; 3] = [18446744073709551615, 0, 0];
+    let raised = handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            element_add(inout a, 0, 1);
+            false
+        } with {
+            return value => value,
+            raise(e, resume) => false,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => true,
+    };
+    raised && a[0] == 18446744073709551615
+}
+
+fn array_errors() -> bool {
+    element_division(1, 0) == DIVIDE_BY_ZERO
+        && element_division(0, -1) == OVERFLOW
+        && element_division(3, 2) == OUT_OF_BOUNDS
+        && element_division(3, 0) == OUT_OF_BOUNDS
+        && element_shift_code(0, 8) == OVERFLOW
+        && element_shift_code(0, 18446744073709551617) == OVERFLOW
+        && element_shift_code(5, 1) == OUT_OF_BOUNDS
+        && element_add_overflows()
+}
+
+fn real_fields(inout r: Real, v: f64) {
+    r.x += v;
+    r.x *= 3.0;
+    r.x -= 1.0;
+    r.x /= 4.0;
+    r.y += 1.5;
+}
+
+fn real_element(inout a: [f64; 2], i: u64, v: f64) eff [Fail[RuntimeError]] {
+    a[i] += v;
+    a[i] *= v;
+    a[i] -= 1.0;
+    a[i] /= 4.0;
+}
+
+fn floats() -> bool {
+    handle Fail[RuntimeError] in {
+        let mut r = Real { x: 1.0, y: 2.25 };
+        real_fields(inout r, 2.0);
+        let mut a: [f64; 2] = [0.0, 1.0];
+        real_element(inout a, 1, 2.0);
+        r.x == 2.0 && r.y == 3.75 && a[1] == 1.25
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn wide_local(start: u128) -> u128 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut x = start;
+    x += 5;
+    x *= 3;
+    x -= 4;
+    x /= 7;
+    x %= 1000000007;
+    x <<= 100u32;
+    x >>= 98u32;
+    x
+}
+
+fn wide_fields(inout w: Wide, u: u128, s: i128) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    w.a /= u;
+    w.a += u;
+    w.b /= s;
+    w.b %= s;
+    w.b -= s;
+    w.b >>= 1u32;
+}
+
+fn wide() -> bool {
+    handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            let mut w = Wide { a: U128_MAX, b: I128_MIN };
+            wide_fields(inout w, 3, 1000);
+            wide_local(1000000000000000000000000000000000000) == 138234776
+                && w.a == 113427455640312821154458202477256070488
+                && w.b == -553
+        } with {
+            return value => value,
+            raise(e, resume) => false,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn wide_code(a: u128, b: i128, u: u128, s: i128) -> u64 {
+    let mut w = Wide { a: a, b: b };
+    handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            wide_fields(inout w, u, s);
+            NO_ERROR
+        } with {
+            return value => value,
+            raise(e, resume) => runtime_error(e),
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => OVERFLOW,
+    }
+}
+
+fn wide_errors() -> bool {
+    wide_code(1, 1, 0, 1) == DIVIDE_BY_ZERO
+        && wide_code(1, 1, 1, 0) == DIVIDE_BY_ZERO
+        && wide_code(1, I128_MIN, 1, -1) == OVERFLOW
+        && wide_code(U128_MAX, 1, 1, 1) == OVERFLOW
+}
+
+fn main() -> i32 {
+    if !locals() {
+        LOCAL_CASE
+    } else if !params() {
+        PARAM_CASE
+    } else if !param_errors() {
+        PARAM_ERROR_CASE
+    } else if !divisions() {
+        DIVISION_CASE
+    } else if !shifts() {
+        SHIFT_CASE
+    } else if !shift_errors() {
+        SHIFT_ERROR_CASE
+    } else if !local_fields() {
+        LOCAL_FIELD_CASE
+    } else if !fields() {
+        FIELD_CASE
+    } else if !field_errors() {
+        FIELD_ERROR_CASE
+    } else if !arrays() {
+        ARRAY_CASE
+    } else if !array_errors() {
+        ARRAY_ERROR_CASE
+    } else if !floats() {
+        FLOAT_CASE
+    } else if !wide() {
+        WIDE_CASE
+    } else if !wide_errors() {
+        WIDE_ERROR_CASE
+    } else {
+        0
+    }
+}

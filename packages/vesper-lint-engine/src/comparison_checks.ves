@@ -1,0 +1,291 @@
+// The checks of L0601 that read comparisons: two that are joined by `&&`, a
+// masked value against a constant, and an overflow test after checked
+// arithmetic.
+use @vesper/ast::{Ast, EX_BINARY, ExprNode, expr_at, none};
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/lint::checks::{CheckedRule, TautologyCheck, check_id};
+
+use self::check_syntax::{constant_of, integer_place, unsigned_place, written_operator};
+use self::idioms::{IdiomFinding, add_finding, same_place_ast};
+
+// Below and above every constant `constant_of` returns.
+const UNBOUNDED_LOW: i64 = -4611686018427387904;
+const UNBOUNDED_HIGH: i64 = 4611686018427387904;
+
+const OP_NONE: u8 = 0;
+const OP_LT: u8 = 1;
+const OP_LE: u8 = 2;
+const OP_GT: u8 = 3;
+const OP_GE: u8 = 4;
+const OP_EQ: u8 = 5;
+const OP_NE: u8 = 6;
+
+// The values a place may hold for a comparison of it with a constant to be true.
+copy struct Range {
+    place: u32,
+    low: i64,
+    high: i64,
+}
+
+pub fn comparison_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind != EX_BINARY {
+        return;
+    }
+    let op = lint_name_bytes(in ast, e.a);
+    let left = expr_at(in ast, e.b);
+    let right = expr_at(in ast, e.c);
+    if op.as_slice().eq(in "&&".as_bytes()) {
+        if written_operator(in tokens, in bytes, left, right, in "&&") {
+            joined_ranges(in ast, in world, e, fi, inout r#out);
+        }
+        return;
+    }
+    let comparison = comparison_of(in op.as_slice());
+    if comparison == OP_NONE {
+        return;
+    }
+    masked_comparison(in ast, in world, e, comparison, fi, inout r#out);
+    if overflow_test(in ast, in world, e, comparison) {
+        report(inout r#out, TautologyCheck::PanickingOverflowChecks, fi, e);
+    }
+}
+
+fn comparison_of(in op: Slice[u8]) -> u8 {
+    if op.eq(in "<".as_bytes()) {
+        OP_LT
+    } else if op.eq(in "<=".as_bytes()) {
+        OP_LE
+    } else if op.eq(in ">".as_bytes()) {
+        OP_GT
+    } else if op.eq(in ">=".as_bytes()) {
+        OP_GE
+    } else if op.eq(in "==".as_bytes()) {
+        OP_EQ
+    } else if op.eq(in "!=".as_bytes()) {
+        OP_NE
+    } else {
+        OP_NONE
+    }
+}
+
+// The comparison with its operands exchanged.
+fn mirrored(op: u8) -> u8 {
+    if op == OP_LT {
+        OP_GT
+    } else if op == OP_LE {
+        OP_GE
+    } else if op == OP_GT {
+        OP_LT
+    } else if op == OP_GE {
+        OP_LE
+    } else {
+        op
+    }
+}
+
+fn range_of(in ast: Ast, in world: LintWorld, id: u32) -> Option[Range] {
+    let e = expr_at(in ast, id);
+    if e.kind != EX_BINARY {
+        return Option::None;
+    }
+    let name = lint_name_bytes(in ast, e.a);
+    let mut op = comparison_of(in name.as_slice());
+    let mut place = e.b;
+    let value = match constant_of(in ast, e.c) {
+        Option::Some(value) => value,
+        Option::None => {
+            place = e.c;
+            op = mirrored(op);
+            constant_of(in ast, e.b)?
+        },
+    };
+    if !integer_place(in ast, in world, place) {
+        return Option::None;
+    }
+    let mut range = Range { place, low: UNBOUNDED_LOW, high: UNBOUNDED_HIGH };
+    if op == OP_LT {
+        range.high = value -% 1;
+    } else if op == OP_LE {
+        range.high = value;
+    } else if op == OP_GT {
+        range.low = value +% 1;
+    } else if op == OP_GE {
+        range.low = value;
+    } else if op == OP_EQ {
+        range.low = value;
+        range.high = value;
+    } else {
+        return Option::None;
+    }
+    Option::Some(range)
+}
+
+fn inside(inner: Range, outer: Range) -> bool {
+    outer.low <= inner.low && inner.high <= outer.high
+}
+
+fn joined_ranges(
+    in ast: Ast,
+    in world: LintWorld,
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let (first, second) = match (range_of(in ast, in world, e.b), range_of(in ast, in world, e.c)) {
+        (Option::Some(first), Option::Some(second)) => (first, second),
+        _ => return,
+    };
+    if !same_place_ast(in ast, first.place, second.place) {
+        return;
+    }
+    let low = if first.low > second.low {
+        first.low
+    } else {
+        second.low
+    };
+    let high = if first.high < second.high {
+        first.high
+    } else {
+        second.high
+    };
+    if low > high {
+        report(inout r#out, TautologyCheck::ImpossibleComparisons, fi, e);
+        return;
+    }
+    let equal = first.low == second.low && first.high == second.high;
+    if !equal && (inside(first, second) || inside(second, first)) {
+        report(inout r#out, TautologyCheck::RedundantComparisons, fi, e);
+    }
+}
+
+fn power_of_two(value: i64) -> bool {
+    value > 0 && (value & (value -% 1)) == 0
+}
+
+// `(x & mask) op bound` and `(x | mask) op bound`, in either operand order.
+fn masked_comparison(
+    in ast: Ast,
+    in world: LintWorld,
+    e: ExprNode,
+    comparison: u8,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let mut op = comparison;
+    let mut masked = e.b;
+    let bound = match constant_of(in ast, e.c) {
+        Option::Some(value) => value,
+        Option::None => match constant_of(in ast, e.b) {
+            Option::Some(value) => {
+                masked = e.c;
+                op = mirrored(op);
+                value
+            },
+            Option::None => return,
+        },
+    };
+    let inner = expr_at(in ast, masked);
+    if inner.kind != EX_BINARY || bound < 0 {
+        return;
+    }
+    let name = lint_name_bytes(in ast, inner.a);
+    let is_and = name.as_slice().eq(in "&".as_bytes());
+    if !is_and && !name.as_slice().eq(in "|".as_bytes()) {
+        return;
+    }
+    let mut value = inner.b;
+    let mask = match constant_of(in ast, inner.c) {
+        Option::Some(mask) => mask,
+        Option::None => match constant_of(in ast, inner.b) {
+            Option::Some(mask) => {
+                value = inner.c;
+                mask
+            },
+            Option::None => return,
+        },
+    };
+    // A mask of zero is `erasing_op`'s to report.
+    if mask <= 0 || !integer_place(in ast, in world, value) {
+        return;
+    }
+    let equality = op == OP_EQ || op == OP_NE;
+    let fixed = if is_and {
+        if equality {
+            (bound & mask) != bound
+        } else if op == OP_LT || op == OP_GE {
+            mask < bound || bound == 0
+        } else {
+            mask <= bound
+        }
+    } else if !unsigned_place(in ast, in world, value) {
+        false
+    } else if equality {
+        (bound | mask) != bound
+    } else if op == OP_LT || op == OP_GE {
+        mask >= bound
+    } else {
+        mask > bound
+    };
+    if fixed {
+        report(inout r#out, TautologyCheck::BadBitMask, fi, e);
+        return;
+    }
+    if is_and || equality || mask >= bound || !unsigned_place(in ast, in world, value) {
+        return;
+    }
+    let edge = if op == OP_LT || op == OP_GE {
+        bound
+    } else {
+        bound +% 1
+    };
+    if power_of_two(edge) {
+        report(inout r#out, TautologyCheck::IneffectiveBitMask, fi, e);
+    }
+}
+
+// Whether `sum` is a checked unsigned `a + b` or `a - b` written as `operator`
+// and `other` is the operand that a wrapped result would be compared with.
+fn wrapped_test(
+    in ast: Ast,
+    in world: LintWorld,
+    sum: u32,
+    other: u32,
+    in operator: Str,
+    either: bool,
+) -> bool {
+    let e = expr_at(in ast, sum);
+    if e.kind != EX_BINARY {
+        return false;
+    }
+    let name = lint_name_bytes(in ast, e.a);
+    name.as_slice().eq(in operator.as_bytes())
+        && unsigned_place(in ast, in world, other)
+        && (same_place_ast(in ast, e.b, other) || (either && same_place_ast(in ast, e.c, other)))
+}
+
+// `a + b < a` and `a - b > a`, in either operand order.
+fn overflow_test(in ast: Ast, in world: LintWorld, e: ExprNode, comparison: u8) -> bool {
+    if comparison == OP_LT {
+        wrapped_test(in ast, in world, e.b, e.c, in "+", true)
+            || wrapped_test(in ast, in world, e.c, e.b, in "-", false)
+    } else if comparison == OP_GT {
+        wrapped_test(in ast, in world, e.c, e.b, in "+", true)
+            || wrapped_test(in ast, in world, e.b, e.c, in "-", false)
+    } else {
+        false
+    }
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, e: ExprNode) {
+    let code = check_id(CheckedRule::Tautology, slot);
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}

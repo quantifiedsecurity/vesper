@@ -1,0 +1,660 @@
+// The named checks under the §19.7 rules. A rule is one `L0xxx` code. A check
+// is one of its detections, named after the Clippy lint it covers, with a
+// level and a message of its own.
+//
+// A check's id is CHECK_ID_BASE plus its rule's code number and its slot under
+// that rule. A check in a slot below OPT_IN_SLOT takes its rule's level. One
+// from OPT_IN_SLOT up is allowed unless its own name turns it on.
+//
+// A new check is a slot in its rule's enum, an arm in `check_name` and an arm
+// in `check_message`. A rule's first check also adds the rule to
+// `checked_rule`.
+
+use self::util::at;
+
+/// Above every rule id and code number, so one `u64` holds a rule or a check.
+pub const CHECK_ID_BASE: u64 = 65536;
+/// The first slot of the checks that are off unless named.
+pub const OPT_IN_SLOT: u64 = 128;
+const SLOT_BITS: u64 = 8;
+const SLOT_MASK: u64 = 255;
+const MAX_SLOT_GAP: u64 = 16;
+
+/// The code numbers of the rules that have checks.
+pub enum CheckedRule: _ {
+    UnusedEffect = 102,
+    Mode = 103,
+    Fip = 205,
+    Comprehension = 503,
+    Tautology = 601,
+    EmptyBounds = 603,
+    IgnoredValue = 606,
+    Collect = 612,
+    ContainerMath = 615,
+    RedundantFlow = 621,
+    ManualCombinator = 622,
+    Operator = 623,
+    Ghost = 631,
+    Restriction = 633,
+    Cancel = 641,
+    Secret = 642,
+}
+
+/// L0102.
+pub enum UnusedEffectCheck: _ {
+    EntryGuardRefinement = 128,
+    UngradedResourceEffect = 129,
+}
+
+/// L0103.
+pub enum ModeCheck: _ {
+    WriteOnlyInout = 128,
+    ColorlessCallback = 129,
+}
+
+/// L0205.
+pub enum FipCheck: _ {
+    RebuiltVariant = 128,
+    ReallocatedBox = 129,
+    UnmarkedFip = 130,
+    RecursiveBoxBuilder = 131,
+}
+
+/// L0503.
+pub enum ComprehensionCheck: _ {
+    ManualAny = 128,
+    ManualAll = 129,
+    ManualMax = 130,
+    UnfoldedFmtAppend = 131,
+}
+
+/// L0601 `tautological_or_identical_op`.
+pub enum TautologyCheck: _ {
+    SelfAssignment = 0,
+    ErasingOp = 1,
+    ModuloOne = 2,
+    ImpossibleComparisons = 3,
+    RedundantComparisons = 4,
+    BadBitMask = 5,
+    IneffectiveBitMask = 6,
+    PanickingOverflowChecks = 7,
+    IfsSameCond = 8,
+    AlmostSwapped = 9,
+}
+
+/// L0603 `inverted_or_empty_bounds`.
+pub enum EmptyBoundsCheck: _ {
+    MatchOverlappingArm = 0,
+    OutOfBoundsIndexing = 1,
+    IteratorStepByZero = 2,
+}
+
+/// L0606 `dead_handler_or_ignored_value`.
+pub enum IgnoredCheck: _ {
+    MutRangeBound = 0,
+}
+
+/// L0615 `suboptimal_container_or_math`. Every slot is opt-in.
+pub enum ContainerMathCheck: _ {
+    ManualSwap = 140,
+    ManualSliceFill = 141,
+}
+
+/// L0621 `collapsible_and_redundant_flow`. Every slot is opt-in.
+pub enum FlowCheck: _ {
+    CopiedUnchangedFields = 128,
+    MatchSameArms = 129,
+    ComparisonRangeChain = 130,
+    WrapperOnlyForTraits = 131,
+    BoolComparison = 140,
+    CollapsibleElseIf = 141,
+    NeedlessReturn = 142,
+    SingleMatch = 143,
+    UnnecessaryCast = 144,
+    UnnecessaryFallibleConversions = 145,
+}
+
+/// L0622 `manual_option_result_combinator`. Every slot is opt-in.
+pub enum CombinatorCheck: _ {
+    QuestionMark = 128,
+}
+
+/// L0633 `restricted_arithmetic_or_alloc`. Every slot is opt-in.
+pub enum RestrictionCheck: _ {
+    WildcardEnumMatchArm = 128,
+    TooManyArguments = 129,
+    TooManyLines = 130,
+    FnParamsExcessiveBools = 131,
+    ShadowSame = 132,
+    ShadowReuse = 133,
+    ShadowUnrelated = 134,
+}
+
+/// L0606.
+pub enum HandlerCheck: _ {
+    CapturedHandlerState = 128,
+}
+
+/// L0612.
+pub enum CollectCheck: _ {
+    SinglePassSequence = 128,
+}
+
+/// L0615.
+pub enum ContainerCheck: _ {
+    GuardedIndex = 128,
+    ManualTotalIndex = 129,
+    NeedlessRangeLoop = 130,
+    PushInLoop = 131,
+}
+
+/// L0623.
+pub enum OperatorCheck: _ {
+    WideningCast = 128,
+    ModularCast = 129,
+    SaturatingOperator = 130,
+    SaturatingCast = 131,
+    Complement = 132,
+    AssignOpPattern = 133,
+}
+
+/// L0631.
+pub enum GhostCheck: _ {
+    ContractOnlyValue = 128,
+}
+
+/// L0641.
+pub enum CancelCheck: _ {
+    WorkBeforeCancelCheck = 0,
+    CopiedIoBuffer = 128,
+}
+
+/// L0642.
+pub enum SecretCheck: _ {
+    UnredactedSensitiveValue = 0,
+}
+
+pub fn check_id(code: u64, slot: u64) -> u64 {
+    CHECK_ID_BASE +% wrapping_shl_u64(code, wrapping_u32(SLOT_BITS)) +% slot
+}
+
+pub fn is_check(id: u64) -> bool {
+    id >= CHECK_ID_BASE
+}
+
+pub fn check_code(id: u64) -> u64 {
+    (id -% CHECK_ID_BASE) >> SLOT_BITS
+}
+
+pub fn check_opt_in(id: u64) -> bool {
+    ((id -% CHECK_ID_BASE) & SLOT_MASK) >= OPT_IN_SLOT
+}
+
+fn check_slot(id: u64) -> u64 {
+    (id -% CHECK_ID_BASE) & SLOT_MASK
+}
+
+/// The check's name, or "" for an id that names none.
+pub fn check_name(id: u64) -> Str {
+    if !is_check(id) {
+        return "";
+    }
+    let slot = check_slot(id);
+    match check_code(id) {
+        CheckedRule::UnusedEffect => unused_effect_name(slot),
+        CheckedRule::Mode => mode_name(slot),
+        CheckedRule::Fip => fip_name(slot),
+        CheckedRule::Comprehension => comprehension_name(slot),
+        CheckedRule::Tautology => tautology_name(slot),
+        CheckedRule::EmptyBounds => match slot {
+            EmptyBoundsCheck::MatchOverlappingArm => "match_overlapping_arm",
+            EmptyBoundsCheck::OutOfBoundsIndexing => "out_of_bounds_indexing",
+            EmptyBoundsCheck::IteratorStepByZero => "iterator_step_by_zero",
+            _ => ""
+        },
+        CheckedRule::IgnoredValue => match slot {
+            IgnoredCheck::MutRangeBound => "mut_range_bound",
+            _ => handler_name(slot)
+        },
+        CheckedRule::Collect => collect_name(slot),
+        CheckedRule::ContainerMath => match slot {
+            ContainerMathCheck::ManualSwap => "manual_swap",
+            ContainerMathCheck::ManualSliceFill => "manual_slice_fill",
+            _ => container_name(slot)
+        },
+        CheckedRule::RedundantFlow => match slot {
+            FlowCheck::BoolComparison => "bool_comparison",
+            FlowCheck::CollapsibleElseIf => "collapsible_else_if",
+            FlowCheck::NeedlessReturn => "needless_return",
+            FlowCheck::SingleMatch => "single_match",
+            FlowCheck::UnnecessaryCast => "unnecessary_cast",
+            FlowCheck::UnnecessaryFallibleConversions => "unnecessary_fallible_conversions",
+            _ => flow_name(slot)
+        },
+        CheckedRule::ManualCombinator => match slot {
+            CombinatorCheck::QuestionMark => "question_mark",
+            _ => ""
+        },
+        CheckedRule::Operator => operator_name(slot),
+        CheckedRule::Ghost => ghost_name(slot),
+        CheckedRule::Restriction => match slot {
+            RestrictionCheck::WildcardEnumMatchArm => "wildcard_enum_match_arm",
+            RestrictionCheck::TooManyArguments => "too_many_arguments",
+            RestrictionCheck::TooManyLines => "too_many_lines",
+            RestrictionCheck::FnParamsExcessiveBools => "fn_params_excessive_bools",
+            RestrictionCheck::ShadowSame => "shadow_same",
+            RestrictionCheck::ShadowReuse => "shadow_reuse",
+            RestrictionCheck::ShadowUnrelated => "shadow_unrelated",
+            _ => ""
+        },
+        CheckedRule::Cancel => cancel_name(slot),
+        CheckedRule::Secret => secret_name(slot),
+        _ => ""
+    }
+}
+
+pub fn check_message(id: u64) -> Str {
+    let slot = check_slot(id);
+    match check_code(id) {
+        CheckedRule::UnusedEffect => unused_effect_message(slot),
+        CheckedRule::Mode => mode_message(slot),
+        CheckedRule::Fip => fip_message(slot),
+        CheckedRule::Comprehension => comprehension_message(slot),
+        CheckedRule::Tautology => tautology_message(slot),
+        CheckedRule::EmptyBounds => match slot {
+            EmptyBoundsCheck::MatchOverlappingArm =>
+                "this pattern overlaps an earlier arm, which takes the shared values",
+            EmptyBoundsCheck::OutOfBoundsIndexing => "this index is past the end of the array",
+            EmptyBoundsCheck::IteratorStepByZero => "a step of zero yields nothing",
+            _ => ""
+        },
+        CheckedRule::IgnoredValue => match slot {
+            IgnoredCheck::MutRangeBound =>
+                "the loop's end was read once, so this does not change how far it runs",
+            _ => handler_message(slot)
+        },
+        CheckedRule::Collect => collect_message(slot),
+        CheckedRule::ContainerMath => match slot {
+            ContainerMathCheck::ManualSwap => "these statements swap two places; call `swap`",
+            ContainerMathCheck::ManualSliceFill =>
+                "this loop sets every element to one value; call `fill`",
+            _ => container_message(slot)
+        },
+        CheckedRule::RedundantFlow => match slot {
+            FlowCheck::BoolComparison => "this comparison with a boolean literal is redundant",
+            FlowCheck::CollapsibleElseIf => "this `else { if .. }` can be written `else if`",
+            FlowCheck::NeedlessReturn => "this is the function's value without `return`",
+            FlowCheck::SingleMatch =>
+                "only one arm of this `match` does something; `if let` says that",
+            FlowCheck::UnnecessaryCast => "the value already has this type",
+            FlowCheck::UnnecessaryFallibleConversions => "this conversion cannot fail; write `:>`",
+            _ => flow_message(slot)
+        },
+        CheckedRule::ManualCombinator => match slot {
+            CombinatorCheck::QuestionMark => "`?` passes this failure on",
+            _ => ""
+        },
+        CheckedRule::Operator => operator_message(slot),
+        CheckedRule::Ghost => ghost_message(slot),
+        CheckedRule::Restriction => match slot {
+            RestrictionCheck::WildcardEnumMatchArm =>
+                "this arm also takes variants added later; name each variant",
+            RestrictionCheck::TooManyArguments => "this function has more than 7 parameters",
+            RestrictionCheck::TooManyLines => "this function has more than 100 lines of code",
+            RestrictionCheck::FnParamsExcessiveBools =>
+                "this function has more than 3 `bool` parameters",
+            RestrictionCheck::ShadowSame => "this binds a name to itself again",
+            RestrictionCheck::ShadowReuse => "this rebinds a name that its value reads",
+            RestrictionCheck::ShadowUnrelated => "this rebinds a name with an unrelated value",
+            _ => ""
+        },
+        CheckedRule::Cancel => cancel_message(slot),
+        CheckedRule::Secret => secret_message(slot),
+        _ => ""
+    }
+}
+
+fn unused_effect_name(slot: u64) -> Str {
+    match slot {
+        UnusedEffectCheck::EntryGuardRefinement => "entry_guard_refinement",
+        UnusedEffectCheck::UngradedResourceEffect => "ungraded_resource_effect",
+        _ => ""
+    }
+}
+
+fn unused_effect_message(slot: u64) -> Str {
+    match slot {
+        UnusedEffectCheck::EntryGuardRefinement =>
+            "this entry guard is a refinement: declare the range with 'is' on the parameter and pass it with '<-'",
+        UnusedEffectCheck::UngradedResourceEffect =>
+            "this straight-line function has an ungraded resource effect; bound it with '@<= k'",
+        _ => ""
+    }
+}
+
+fn mode_name(slot: u64) -> Str {
+    match slot {
+        ModeCheck::WriteOnlyInout => "write_only_inout",
+        ModeCheck::ColorlessCallback => "colorless_callback",
+        _ => ""
+    }
+}
+
+fn mode_message(slot: u64) -> Str {
+    match slot {
+        ModeCheck::WriteOnlyInout =>
+            "this 'inout' parameter is only written; declare it 'out' and drop the callers' placeholder values",
+        ModeCheck::ColorlessCallback =>
+            "this callback is only called; accept effectful callbacks with a row variable '[e: eff]'",
+        _ => ""
+    }
+}
+
+fn fip_name(slot: u64) -> Str {
+    match slot {
+        FipCheck::RebuiltVariant => "rebuilt_variant",
+        FipCheck::ReallocatedBox => "reallocated_box",
+        FipCheck::UnmarkedFip => "unmarked_fip",
+        FipCheck::RecursiveBoxBuilder => "recursive_box_builder",
+        _ => ""
+    }
+}
+
+fn fip_message(slot: u64) -> Str {
+    match slot {
+        FipCheck::RebuiltVariant =>
+            "this match rebuilds the variant it reads; update it in place with 'match inout'",
+        FipCheck::ReallocatedBox =>
+            "this box is taken apart and allocated again; update its value through 'match inout'",
+        FipCheck::UnmarkedFip =>
+            "every arm rebuilds a variant of the consumed value; '@fip' can check that it allocates nothing",
+        FipCheck::RecursiveBoxBuilder =>
+            "this builder recurses inside 'Box::new'; fill the tail through 'open_hole' and 'fill_ctor' to loop instead",
+        _ => ""
+    }
+}
+
+fn comprehension_name(slot: u64) -> Str {
+    match slot {
+        ComprehensionCheck::ManualAny => "manual_any",
+        ComprehensionCheck::ManualAll => "manual_all",
+        ComprehensionCheck::ManualMax => "manual_max",
+        ComprehensionCheck::UnfoldedFmtAppend => "unfolded_fmt_append",
+        _ => ""
+    }
+}
+
+fn comprehension_message(slot: u64) -> Str {
+    match slot {
+        ComprehensionCheck::ManualAny =>
+            "this search loop is 'any{..}' from @vesper-std/core::iter",
+        ComprehensionCheck::ManualAll => "this loop is 'all{..}' from @vesper-std/core::iter",
+        ComprehensionCheck::ManualMax =>
+            "this running maximum is 'max{..}' from @vesper-std/core::iter",
+        ComprehensionCheck::UnfoldedFmtAppend =>
+            "these appends to a new byte sequence fold into 'fmt{ new; .. }'",
+        _ => ""
+    }
+}
+
+fn tautology_name(slot: u64) -> Str {
+    match slot {
+        TautologyCheck::SelfAssignment => "self_assignment",
+        TautologyCheck::ErasingOp => "erasing_op",
+        TautologyCheck::ModuloOne => "modulo_one",
+        TautologyCheck::ImpossibleComparisons => "impossible_comparisons",
+        TautologyCheck::RedundantComparisons => "redundant_comparisons",
+        TautologyCheck::BadBitMask => "bad_bit_mask",
+        TautologyCheck::IneffectiveBitMask => "ineffective_bit_mask",
+        TautologyCheck::PanickingOverflowChecks => "panicking_overflow_checks",
+        TautologyCheck::IfsSameCond => "ifs_same_cond",
+        TautologyCheck::AlmostSwapped => "almost_swapped",
+        _ => ""
+    }
+}
+
+fn tautology_message(slot: u64) -> Str {
+    match slot {
+        TautologyCheck::SelfAssignment => "this assigns a place to itself",
+        TautologyCheck::ErasingOp => "this operation always yields zero",
+        TautologyCheck::ModuloOne => "the remainder of a division by 1 or -1 is always zero",
+        TautologyCheck::ImpossibleComparisons => "these comparisons can never both hold",
+        TautologyCheck::RedundantComparisons =>
+            "one of these comparisons already implies the other",
+        TautologyCheck::BadBitMask =>
+            "this comparison of a masked value has the same result for every value",
+        TautologyCheck::IneffectiveBitMask =>
+            "this mask does not change the result of the comparison",
+        TautologyCheck::PanickingOverflowChecks =>
+            "checked arithmetic fails before this test can see a wrapped result",
+        TautologyCheck::IfsSameCond =>
+            "this condition repeats an earlier one in the chain, so its branch never runs",
+        TautologyCheck::AlmostSwapped =>
+            "these two assignments leave both places with one value; swap through a temporary",
+        _ => ""
+    }
+}
+
+fn handler_name(slot: u64) -> Str {
+    match slot {
+        HandlerCheck::CapturedHandlerState => "captured_handler_state",
+        _ => ""
+    }
+}
+
+fn handler_message(slot: u64) -> Str {
+    match slot {
+        HandlerCheck::CapturedHandlerState =>
+            "this handler clause mutates a captured local; hold it in 'handle E state s = init'",
+        _ => ""
+    }
+}
+
+fn collect_name(slot: u64) -> Str {
+    match slot {
+        CollectCheck::SinglePassSequence => "single_pass_sequence",
+        _ => ""
+    }
+}
+
+fn collect_message(slot: u64) -> Str {
+    match slot {
+        CollectCheck::SinglePassSequence =>
+            "every caller iterates this sequence once; a 'gen fn' that yields avoids building it",
+        _ => ""
+    }
+}
+
+fn container_name(slot: u64) -> Str {
+    match slot {
+        ContainerCheck::GuardedIndex => "guarded_index",
+        ContainerCheck::ManualTotalIndex => "manual_total_index",
+        ContainerCheck::NeedlessRangeLoop => "needless_range_loop",
+        ContainerCheck::PushInLoop => "push_in_loop",
+        _ => ""
+    }
+}
+
+fn container_message(slot: u64) -> Str {
+    match slot {
+        ContainerCheck::GuardedIndex => "this bounds guard is the total index 's[?i]'",
+        ContainerCheck::ManualTotalIndex => "write this checked read as 's[?i]'",
+        ContainerCheck::NeedlessRangeLoop =>
+            "the index is only used to reach one element; loop over the elements",
+        ContainerCheck::PushInLoop =>
+            "append the whole sequence with 'extend' instead of pushing each element",
+        _ => ""
+    }
+}
+
+fn flow_name(slot: u64) -> Str {
+    match slot {
+        FlowCheck::CopiedUnchangedFields => "copied_unchanged_fields",
+        FlowCheck::MatchSameArms => "match_same_arms",
+        FlowCheck::ComparisonRangeChain => "comparison_range_chain",
+        FlowCheck::WrapperOnlyForTraits => "wrapper_only_for_traits",
+        _ => ""
+    }
+}
+
+fn flow_message(slot: u64) -> Str {
+    match slot {
+        FlowCheck::CopiedUnchangedFields => "copy the unchanged fields with '..base'",
+        FlowCheck::MatchSameArms => "these arms have the same body; join their patterns with '|'",
+        FlowCheck::ComparisonRangeChain =>
+            "these comparisons test ranges; match on inclusive range patterns",
+        FlowCheck::WrapperOnlyForTraits =>
+            "this newtype only carries trait implementations; a named 'model' with 'using' needs no wrapper",
+        _ => ""
+    }
+}
+
+fn operator_name(slot: u64) -> Str {
+    match slot {
+        OperatorCheck::WideningCast => "manual_widening_cast",
+        OperatorCheck::ModularCast => "manual_modular_cast",
+        OperatorCheck::SaturatingOperator => "manual_saturating_operator",
+        OperatorCheck::SaturatingCast => "manual_saturating_cast",
+        OperatorCheck::Complement => "manual_complement",
+        OperatorCheck::AssignOpPattern => "assign_op_pattern",
+        _ => ""
+    }
+}
+
+fn operator_message(slot: u64) -> Str {
+    match slot {
+        OperatorCheck::WideningCast => "write this lossless widening with ':>'",
+        OperatorCheck::ModularCast => "write this modular truncation with 'as%'",
+        OperatorCheck::SaturatingOperator =>
+            "write this saturating operation with '+|', '-|' or '*|'",
+        OperatorCheck::SaturatingCast => "this clamp and narrowing is the saturating cast 'as|'",
+        OperatorCheck::Complement => "write this complement with '~'",
+        OperatorCheck::AssignOpPattern => "update the place with a compound assignment",
+        _ => ""
+    }
+}
+
+fn ghost_name(slot: u64) -> Str {
+    match slot {
+        GhostCheck::ContractOnlyValue => "contract_only_value",
+        _ => ""
+    }
+}
+
+fn ghost_message(slot: u64) -> Str {
+    match slot {
+        GhostCheck::ContractOnlyValue =>
+            "this value is read only by contracts and assertions; declare it 'ghost'",
+        _ => ""
+    }
+}
+
+fn cancel_name(slot: u64) -> Str {
+    match slot {
+        CancelCheck::WorkBeforeCancelCheck => "work_before_cancel_check",
+        CancelCheck::CopiedIoBuffer => "copied_io_buffer",
+        _ => ""
+    }
+}
+
+fn cancel_message(slot: u64) -> Str {
+    match slot {
+        CancelCheck::WorkBeforeCancelCheck =>
+            "this work runs before the first cancellation check; poll 'Cancel::check()' first",
+        CancelCheck::CopiedIoBuffer =>
+            "this buffer is copied to be handed to I/O; 'escrow' or 'reap' can lend it instead",
+        _ => ""
+    }
+}
+
+fn secret_name(slot: u64) -> Str {
+    match slot {
+        SecretCheck::UnredactedSensitiveValue => "unredacted_sensitive_value",
+        _ => ""
+    }
+}
+
+fn secret_message(slot: u64) -> Str {
+    match slot {
+        SecretCheck::UnredactedSensitiveValue =>
+            "this credential or personal value reaches an output without redaction",
+        _ => ""
+    }
+}
+
+fn spelled(in bytes: Slice[u8], in name: Str) -> bool {
+    let wanted = name.as_bytes();
+    if wanted.len() != bytes.len() {
+        return false;
+    }
+    for i in 0..wanted.len() {
+        if at(in bytes, i) != at(in wanted, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Each rule that has checks, by position, then 0. A name lookup reads only
+// these.
+fn checked_rule(i: u64) -> u64 {
+    match i {
+        0 => CheckedRule::UnusedEffect,
+        1 => CheckedRule::Mode,
+        2 => CheckedRule::Fip,
+        3 => CheckedRule::Comprehension,
+        4 => CheckedRule::Tautology,
+        5 => CheckedRule::EmptyBounds,
+        6 => CheckedRule::IgnoredValue,
+        7 => CheckedRule::Collect,
+        8 => CheckedRule::ContainerMath,
+        9 => CheckedRule::RedundantFlow,
+        10 => CheckedRule::ManualCombinator,
+        11 => CheckedRule::Operator,
+        12 => CheckedRule::Ghost,
+        13 => CheckedRule::Restriction,
+        14 => CheckedRule::Cancel,
+        15 => CheckedRule::Secret,
+        _ => 0
+    }
+}
+
+/// The id of the check spelled `bytes`, or 0 when there is none.
+pub fn check_named(in bytes: Slice[u8]) -> u64 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut at_rule: u64 = 0;
+    while checked_rule(at_rule) != 0 {
+        let code = checked_rule(at_rule);
+        let inherited = named_from(in bytes, check_id(code, 0));
+        if inherited != 0 {
+            return inherited;
+        }
+        let opt_in = named_from(in bytes, check_id(code, OPT_IN_SLOT));
+        if opt_in != 0 {
+            return opt_in;
+        }
+        at_rule = at_rule +% 1;
+    }
+    0
+}
+
+// The slots of one rule run up from each first slot, with fewer than
+// MAX_SLOT_GAP unused ones between two checks.
+fn named_from(in bytes: Slice[u8], first: u64) -> u64 {
+    let mut id = first;
+    let mut unused: u64 = 0;
+    while unused < MAX_SLOT_GAP {
+        if check_name(id).as_bytes().is_empty() {
+            unused = unused +% 1;
+        } else {
+            unused = 0;
+            if spelled(in bytes, in check_name(id)) {
+                return id;
+            }
+        }
+        id = id +% 1;
+    }
+    0
+}

@@ -3936,18 +3936,9 @@ fn diverges(in c: Ctx, in p: Program, in g: G, block: u64) -> bool {
     false
 }
 
-// The blocks a walk of `g` from the successors of `from` reaches without
-// entering `stop`. A path that diverges goes no further. With `leaves`, a
-// path that returns from the function counts as reaching `from`.
-fn reaches_past(
-    in c: Ctx,
-    in p: Program,
-    in g: G,
-    from: u64,
-    stop: u64,
-    target: u64,
-    leaves: bool,
-) -> bool {
+// Whether a walk of `g` from the successors of `from` reaches `target`
+// without entering `stop`. A path that diverges goes no further.
+fn reaches_past(in c: Ctx, in p: Program, in g: G, from: u64, stop: u64, target: u64) -> bool {
     let mut seen = filled8(g.nb, 0);
     let mut queue = ChunkSeq::new[u32]();
     let mut next_of = ChunkSeq::new[u32]();
@@ -3964,9 +3955,6 @@ fn reaches_past(
         }
         next_of.clear();
         successors(in p, add(g.b0, b), inout next_of);
-        if leaves && next_of.is_empty() {
-            return true;
-        }
         for k in 0..next_of.len() {
             let to = w(u32_at(in next_of, k));
             if to == target {
@@ -3981,14 +3969,12 @@ fn reaches_past(
     false
 }
 
-// Whether block `home` runs exactly once each time block `def` completes:
-// every path from `def` reaches `home` before it returns or re-enters `def`,
-// and no path from `home` reaches it again without passing `def`. A temporary
-// defined in `def` can then be dropped in `home`; a failure between the two
-// frees it on its own exit.
-fn runs_once_after(in c: Ctx, in p: Program, in g: G, def: u64, home: u64) -> bool {
-    !reaches_past(in c, in p, in g, def, home, def, true)
-        && !reaches_past(in c, in p, in g, home, def, home, false)
+// Whether block `home` runs at most once each time block `def` completes: no
+// path from `home` reaches it again without passing `def`. A temporary defined
+// in `def` can then be dropped in `home`; a path that skips `home`, as a
+// failure or an early `return` does, frees it on its own way out.
+fn runs_at_most_once(in c: Ctx, in p: Program, in g: G, def: u64, home: u64) -> bool {
+    !reaches_past(in c, in p, in g, home, def, home)
 }
 
 // `fip::temporary_drops`: each owned temporary as (block, index, value),
@@ -4101,6 +4087,8 @@ pub fn temporary_drops(
                 set8(inout produced, dest, 1);
             }
             borrows.clear();
+            // Where the borrows last through.
+            let mut held = b;
             let mut until = i;
             if inst.op == Op::Bind && p.op(inc(operands)) == Pat::Wild {
                 // A wildcard takes no ownership. Count the read as a borrow
@@ -4114,7 +4102,9 @@ pub fn temporary_drops(
                     }
                 }
             } else if inst.op == Op::Seq {
-                until = seq_borrows(in e, inout c, in p, in g, b, i, inout borrows);
+                let (block, last) = seq_borrows(in e, inout c, in p, in g, b, i, inout borrows);
+                held = block;
+                until = last;
             }
             ops.clear();
             push_operands(in p, ii, inout ops);
@@ -4132,7 +4122,7 @@ pub fn temporary_drops(
             for x in 0..borrows.len() {
                 let v = w(u32_at(in borrows, x));
                 if v < nv {
-                    uses.add_borrow(v, b, until);
+                    uses.add_borrow(v, held, until);
                 }
             }
             for y in 0..ops.len() {
@@ -4249,7 +4239,7 @@ pub fn temporary_drops(
             }
             entry = u64_at(in uses.enext, entry);
         }
-        if !ok || (home != b && !runs_once_after(in c, in p, in g, b, home)) {
+        if !ok || (home != b && !runs_at_most_once(in c, in p, in g, b, home)) {
             continue;
         }
         // After the last borrow there, or after the definition if none is.

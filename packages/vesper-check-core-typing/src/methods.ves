@@ -4,8 +4,9 @@
 // the receiver types (`receiver_type`, `text_receiver_type`,
 // `peek_type`).
 //
-// Views of sequences (`as_bytes` gives a `Slice[u8]`), sequence and tiled
-// methods and trait calls are checked elsewhere: they skip the function.
+// Views of sequences (`as_bytes` gives a `Slice[u8]`), sequence methods
+// and trait calls are checked elsewhere: they skip the function. The
+// methods of a `TiledSeq` are tiled.ves's.
 // The checker reports no E1531 view diagnostics, which the clean corpus
 // never raises.
 
@@ -48,6 +49,7 @@ use self::exprs::{
     note_place_marker,
     place_of,
     previous_pass_type,
+    push_ex,
     record,
     trait_call_index,
     trait_method,
@@ -58,6 +60,7 @@ use self::ints::{Lit, default_of, fits, int_bits, int_unsigned};
 use self::opfacts::{array_element, mark_narrow, mark_partial, place_root};
 use self::relations::{compatible, infer, item, lit_of, mk_lit};
 use self::report::{error, fail, help, widening_error};
+use self::tiled::{is_tiled_seq, tiled_method_named, tiled_writes};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -71,6 +74,8 @@ const E_NAME: u8 = 5;
 const E_STRUCT: u8 = 7;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
+const E_MATCH: u8 = 14;
+const E_BREAK: u8 = 20;
 const E_INDEX: u8 = 40;
 
 // Argument passing (keep equal to exprs.ves).
@@ -237,10 +242,9 @@ pub fn peek_type(inout ck: Ck, e: u32) -> u32 {
             return hole;
         }
         let root_ty = binding(in ck, bind_index).ty;
-        let ty = field_path(inout ck, root_ty, in path);
-        if ty == NONE32 {
+        let Option::Some(ty) = field_path(inout ck, root_ty, in path) else {
             return hole;
-        }
+        };
         if path.len() == 1 && ck.ex(e).kind == E_FIELD {
             set_id(inout ck.field_base_types, w(e), root_ty);
         }
@@ -280,34 +284,32 @@ pub fn constant_type(in ck: Ck, e: u32) -> u32 {
 }
 
 // The name of the type a struct or variant literal builds, when the type is not
-// generic (`receiver_type`'s `adts` lookup), or NONE32.
-fn struct_literal_type(in ck: Ck, ex: Ex) -> u32 {
-    let ctor = ctor_of(in ck, ex.y, ex.z);
-    if ctor == NONE64 {
-        return NONE32;
-    }
+// generic (`receiver_type`'s `adts` lookup).
+fn struct_literal_type(in ck: Ck, ex: Ex) -> Option[u32] {
+    let Option::Some(ctor) = ctor_of(in ck, ex.y, ex.z) else {
+        return Option::None;
+    };
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
     // A struct is named bare and a variant with its enum (`Fault::Split { at }`).
     if adt.is_enum == (ex.y == UNQUALIFIED) || adt.gn != 0 {
-        return NONE32;
+        return Option::None;
     }
-    adt.name
+    Option::Some(adt.name)
 }
 
-// The name of the struct an unqualified generic struct literal builds, or NONE32.
-pub fn generic_struct_literal_name(in ck: Ck, ex: Ex) -> u32 {
+// The name of the struct an unqualified generic struct literal builds.
+pub fn generic_struct_literal_name(in ck: Ck, ex: Ex) -> Option[u32] {
     if ex.y != UNQUALIFIED {
-        return NONE32;
+        return Option::None;
     }
-    let ctor = ctor_of(in ck, ex.y, ex.z);
-    if ctor == NONE64 {
-        return NONE32;
-    }
+    let Option::Some(ctor) = ctor_of(in ck, ex.y, ex.z) else {
+        return Option::None;
+    };
     let adt = ck.ctx.world.adt(n32(ctor >> 32));
     if adt.is_enum || adt.gn == 0 {
-        return NONE32;
+        return Option::None;
     }
-    adt.name
+    Option::Some(adt.name)
 }
 
 // `Checker::receiver_type`: the static type of a receiver before it is
@@ -330,11 +332,10 @@ pub fn receiver_type(inout ck: Ck, e: u32) -> u32 {
         return peeked;
     }
     if ex.kind == E_STRUCT {
-        let struct_type = struct_literal_type(in ck, ex);
-        if struct_type != NONE32 {
+        if let Option::Some(struct_type) = struct_literal_type(in ck, ex) {
             return named(inout ck, struct_type);
         }
-        if generic_struct_literal_name(in ck, ex) != NONE32 {
+        if generic_struct_literal_name(in ck, ex).is_some() {
             return hole;
         }
         ck.skip = true;
@@ -558,7 +559,15 @@ fn compared_text(inout ck: Ck, e: u32) {
     let ty = expr(inout ck, e);
     if !ck.skip && ty != hole && !is_text(in ck, ty) {
         let ex = ck.ex(e);
-        error(inout ck, "E0200", ex.start, ex.end);
+        fail(
+            inout ck,
+            "E0200 a string compares only with a String or Str, found '$t'",
+            w(ty),
+            0,
+            0,
+            ex.start,
+            ex.end,
+        );
     }
 }
 
@@ -604,19 +613,19 @@ fn mutates(op: u8) -> bool {
 }
 
 // The source of a whole byte view resolved on a `Str` receiver.
-pub fn str_bytes_view(in ck: Ck, value: Ex) -> u32 {
+pub fn str_bytes_view(in ck: Ck, value: Ex) -> Option[u32] {
     if value.kind != E_CALL || value.n != 0 || value.m != 0 {
-        return NONE32;
+        return Option::None;
     }
     let callee = ck.ex(value.x);
     if callee.kind != E_FIELD || !is_method(in ck, callee.y, AS_BYTES) {
-        return NONE32;
+        return Option::None;
     }
     let receiver = u32_at(in ck.ex_types, w(callee.x));
     if is_str(in ck, receiver) && resolve(in ck, callee.y, receiver) == OP_AS_BYTES {
-        callee.x
+        Option::Some(callee.x)
     } else {
-        NONE32
+        Option::None
     }
 }
 
@@ -657,8 +666,11 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         // E1532 (a `String` update on a `Str`) never reaches the corpus.
         return unhandled();
     }
-    if ex.m != 0 || ex.n != arity(op) {
-        error(inout ck, "E0207", ex.start, ex.end);
+    if ex.m != 0 {
+        type_arguments_error(inout ck, callee.y, ex.start, ex.end);
+    }
+    if ex.n != arity(op) {
+        argument_count_error(inout ck, callee.y, arity(op), ex.n, ex.start, ex.end);
     } else if op == OP_PUSH_STR || op == OP_PUSH_CHAR || op == OP_RESERVE {
         check_realtime_allocation(inout ck, ex);
     }
@@ -692,7 +704,12 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     if mutates(op) {
         if !is_place(in ck, base) {
             let base_ex = ck.ex(base);
-            error(inout ck, "E0300", base_ex.start, base_ex.end);
+            error(
+                inout ck,
+                "E0300 this string operation updates its receiver, which must be a place",
+                base_ex.start,
+                base_ex.end,
+            );
             expr(inout ck, base);
             return typed_as(ck.ctx.types.unit);
         }
@@ -704,8 +721,17 @@ pub fn string_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     for i in 0..w(ex.n) {
         let arg = actual_arg(in ck, ex, i);
         let arg_ex = ck.ex(arg.expr);
-        if arg.explicit && arg.pass != P_IN && i < w(arity(op)) {
-            error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+        if i < w(arity(op)) && op == OP_PUSH_STR {
+            if arg.explicit && arg.pass != P_IN {
+                error(
+                    inout ck,
+                    "E0308 push_str borrows its source by 'in'",
+                    arg_ex.start,
+                    arg_ex.end,
+                );
+            }
+        } else if i < w(arity(op)) {
+            by_value(inout ck, arg, callee.y);
         }
         if i >= w(arity(op)) {
             expr(inout ck, arg.expr);
@@ -818,32 +844,43 @@ pub fn slice_of(
 }
 
 // The receiver of a shared whole view (`s.as_slice()` or `s.as_bytes()`),
-// or NONE32; `as_slice_mut` is a loan of the place, not a view.
-pub fn shared_view_base(in ck: Ck, e: u32) -> u32 {
+// if `e` is one; `as_slice_mut` is a loan of the place, not a view.
+pub fn shared_view_base(in ck: Ck, e: u32) -> Option[u32] {
     let ex = ck.ex(e);
     if ex.kind != E_CALL || ex.n != 0 {
-        return NONE32;
+        return Option::None;
     }
     let callee = ck.ex(ex.x);
     if callee.kind == E_FIELD
         && (is_method(in ck, callee.y, AS_SLICE) || is_method(in ck, callee.y, AS_BYTES))
     {
-        return callee.x;
+        return Option::Some(callee.x);
     }
-    NONE32
+    Option::None
 }
 
-// The base of the text view `s.as_str()`, or NONE32.
-pub fn text_view_base(in ck: Ck, e: u32) -> u32 {
+// Whether `e` is `s.as_slice_mut()`, the exclusive loan of the place that a
+// `let mut` may hold.
+pub fn is_exclusive_loan(in ck: Ck, e: u32) -> bool {
     let ex = ck.ex(e);
     if ex.kind != E_CALL || ex.n != 0 {
-        return NONE32;
+        return false;
+    }
+    let callee = ck.ex(ex.x);
+    callee.kind == E_FIELD && is_method(in ck, callee.y, AS_SLICE_MUT)
+}
+
+// The base of the text view `s.as_str()`, if `e` is one.
+pub fn text_view_base(in ck: Ck, e: u32) -> Option[u32] {
+    let ex = ck.ex(e);
+    if ex.kind != E_CALL || ex.n != 0 {
+        return Option::None;
     }
     let callee = ck.ex(ex.x);
     if callee.kind == E_FIELD && is_method(in ck, callee.y, AS_STR) {
-        return callee.x;
+        return Option::Some(callee.x);
     }
-    NONE32
+    Option::None
 }
 
 pub fn shared_sequence_view(inout ck: Ck, source: u32, actual: u32, expected: u32) -> u32 {
@@ -1045,6 +1082,15 @@ pub const NO_RECEIVER_PASS: u8 = 255;
 // `ty` when it is a sequence, slice or `String`/`Str` operation
 // (`SeqOp::receiver_pass`, which `element_paths` asks), else NO_RECEIVER_PASS.
 pub fn builtin_receiver_pass(in ck: Ck, ty: u32, method: u32, operands: u32) -> u8 {
+    if is_tiled_seq(in ck, ty) {
+        if !tiled_method_named(in ck, method) {
+            return NO_RECEIVER_PASS;
+        }
+        if tiled_writes(in ck, method) {
+            return P_INOUT;
+        }
+        return P_IN;
+    }
     if is_seq_or_slice(in ck, ty) {
         if ck.ctx.types.name(ty) == ck.ctx.world.k.region_seq
             && (is_method(in ck, method, RESERVE_EXACT)
@@ -1300,19 +1346,139 @@ fn view_receiver(in ck: Ck, e: u32) -> u32 {
     NONE32
 }
 
-fn by_value(inout ck: Ck, arg: Arg) {
+// An operand a built-in method takes by value, written with a pass mode.
+pub fn by_value(inout ck: Ck, arg: Arg, method: u32) {
     if arg.explicit && arg.pass != P_IN {
         let arg_ex = ck.ex(arg.expr);
-        error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+        fail(
+            inout ck,
+            "E0308 '$n' takes this argument by value",
+            w(method),
+            0,
+            0,
+            arg_ex.start,
+            arg_ex.end,
+        );
     }
 }
 
-fn arg_of_type(inout ck: Ck, e: u32, goal: u32) {
+fn type_arguments_error(inout ck: Ck, name: u32, start: u64, end: u64) {
+    fail(inout ck, "E0207 '$n' takes no type arguments", w(name), 0, 0, start, end);
+}
+
+fn argument_count_error(inout ck: Ck, name: u32, expected: u32, found: u32, start: u64, end: u64) {
+    fail(
+        inout ck,
+        "E0207 '$n' expects $d arguments, found $d",
+        w(name),
+        w(expected),
+        w(found),
+        start,
+        end,
+    );
+}
+
+pub fn arg_of_type(inout ck: Ck, e: u32, goal: u32) {
     let ty = expr_expected(inout ck, e, goal);
     if !ck.skip {
         let ex = ck.ex(e);
         expect_type(inout ck, goal, ty, ex.start, ex.end);
     }
+}
+
+// The arms of the match a `for p in inout s` loop steps with: `Some(p)` and
+// the break.
+const LOOP_STEP_ARMS: u32 = 2;
+
+// Whether the match `ex` is the step of a `for p in inout s` loop: the parser
+// writes `match (inout s).next() { Some(p) => .., None => break }` with an
+// empty `break`, which source text cannot spell.
+pub fn inout_loop_step(in ck: Ck, ex: Ex) -> bool {
+    if ex.kind != E_MATCH || ex.n != LOOP_STEP_ARMS {
+        return false;
+    }
+    let last = ck.ex(ck.arm(add(w(ex.a), 1)).body);
+    last.kind == E_BREAK && last.start == last.end
+}
+
+// Whether `element_loop_step` typed the call: its index is the empty literal
+// at the call's end, which source text cannot spell.
+pub fn element_loop_call(in ck: Ck, call: Ex) -> bool {
+    if call.kind != E_CALL || call.n != 1 || ck.ex_kind(call.x) != E_FIELD {
+        return false;
+    }
+    let index = ck.ex(actual_arg(in ck, call, 0).expr);
+    index.kind == E_INT && index.start == call.end && index.end == call.end
+}
+
+// Whether the match `ex` steps a `for p in inout s` loop that lends the
+// elements of a sequence or array.
+pub fn element_loop(in ck: Ck, ex: Ex) -> bool {
+    inout_loop_step(in ck, ex) && element_loop_call(in ck, ck.ex(ex.x))
+}
+
+// Over a sequence or array, `for p in inout s` lends each element in turn:
+// its step is typed as `match s.try_get_mut(0)`. The index is not read here;
+// lowering counts it. A stream keeps its `next` call.
+pub fn element_loop_step(inout ck: Ck, m: u32) {
+    let ex = ck.ex(m);
+    if !inout_loop_step(in ck, ex) {
+        return;
+    }
+    let mut call = ck.ex(ex.x);
+    if call.kind != E_CALL {
+        return;
+    }
+    let mut callee = ck.ex(call.x);
+    if callee.kind != E_FIELD {
+        return;
+    }
+    let base_ty = peek_type(inout ck, callee.x);
+    if !is_seq_or_slice(in ck, base_ty) && array_element(in ck, base_ty) == NONE32 {
+        return;
+    }
+    let some = ck.pats.pat(ck.arm(w(ex.a)).pat);
+    let payload = ck.pats.kid(w(some.kid_start));
+    let bound = ck.pats.pat(payload);
+    if bound.kind != P_BIND && bound.kind != P_WILD {
+        let at = ck.patx(ck.arm(w(ex.a)).pat);
+        error(
+            inout ck,
+            "E0213 'for … in inout' binds each element to a name or '_'",
+            at.start,
+            at.end,
+        );
+        // An element view binds no sub-pattern, so the step would be declined
+        // and the error above lost with it.
+        ck.pats.discard(payload);
+    }
+    if call.n != 0 {
+        return;
+    }
+    let index = push_ex(
+        inout ck,
+        Ex {
+            kind: E_INT,
+            start: call.end,
+            end: call.end,
+            a: 0,
+            n: 0,
+            b: 0,
+            m: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            neg: false,
+            mag: 0,
+            hi: 0,
+        },
+    );
+    call.a = n32(ck.args.len());
+    call.n = 1;
+    ck.args.push(Arg { pass: P_SINK, explicit: false, expr: index });
+    callee.y = ck.ctx.names.intern(in TRY_GET_MUT.as_bytes());
+    let renamed = ck.exs.try_set(w(call.x), callee);
+    let stepped = ck.exs.try_set(w(ex.x), call);
 }
 
 // `Checker::element_view_scrutinee`: the pass of an element view `match`
@@ -1337,10 +1503,16 @@ pub fn element_view_scrutinee(inout ck: Ck, ex: Ex) -> u8 {
         return NO_ELEMENT_VIEW;
     };
     let base_ty = peek_type(inout ck, callee.x);
-    if !is_seq_or_slice(in ck, base_ty) {
+    // A `for p in inout s` loop also lends the elements of an array.
+    let array = array_element(in ck, base_ty) != NONE32 && inout_loop_step(in ck, ex);
+    if !is_seq_or_slice(in ck, base_ty) && !array {
         return NO_ELEMENT_VIEW;
     }
-    let elem_ty = seq_elem(in ck, base_ty);
+    let elem_ty = if array {
+        array_element(in ck, base_ty)
+    } else {
+        seq_elem(in ck, base_ty)
+    };
     if pass == P_IN && (elem_ty == ck.ctx.types.infer || mode(in ck, elem_ty) == TyMode::Copy) {
         return NO_ELEMENT_VIEW;
     }
@@ -1399,10 +1571,9 @@ fn bound_bytes_view_of(in ck: Ck, e: u32) -> u32 {
 // Whether `e` is a whole shared view (`a.as_slice()`) of a parameter passed
 // `in`, which nothing can write.
 fn in_param_view(in ck: Ck, e: u32) -> bool {
-    let base = shared_view_base(in ck, e);
-    if base == NONE32 {
+    let Option::Some(base) = shared_view_base(in ck, e) else {
         return false;
-    }
+    };
     let receiver = ck.ex(base);
     if receiver.kind != E_NAME || receiver.y != 0 {
         return false;
@@ -1467,8 +1638,14 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     }
     // A read of the result of a call (`make(in words).len()`): the temporary is
     // typed by the callee's declared result, which the reference checker's `receiver_type` reads.
+    // A temporary typed once already (the receiver of a chained method is typed
+    // ahead of its own check) is still the call's result.
     let mut call_base = false;
-    if base_ty == hole && view == NONE32 && !place && ck.ex(base).kind == E_CALL {
+    if (base_ty == hole || is_seq_or_slice(in ck, base_ty))
+        && view == NONE32
+        && !place
+        && ck.ex(base).kind == E_CALL
+    {
         let declared = receiver_type(inout ck, base);
         if !ck.skip && is_seq_or_slice(in ck, declared) {
             base_ty = declared;
@@ -1482,12 +1659,33 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
             let elem_ty = array_element(in ck, base_ty);
             return typed_as(whole_array_view(inout ck, ex.x, elem_ty));
         }
+        // The step of a `for p in inout a` loop over an array.
+        if ck.element_view != NO_ELEMENT_VIEW
+            && array_element(in ck, base_ty) != NONE32
+            && is_method(in ck, callee.y, TRY_GET_MUT)
+        {
+            ck.views.push(ex.start);
+            ck.views.push(ex.end);
+            ck.views.push(widen_u64(ck.element_view));
+            ck.element_view = NO_ELEMENT_VIEW;
+            record(inout ck, base, base_ty);
+            let u64_ty = named(inout ck, known.u64_);
+            let index = actual_arg(in ck, ex, 0);
+            arg_of_type(inout ck, index.expr, u64_ty);
+            let element = array_element(in ck, base_ty);
+            return typed_as(option_of(inout ck, element));
+        }
         if is_checked_index(in ck, callee.y) || is_checked_index_mut(in ck, callee.y) {
             if base_ty == hole && !place {
                 ck.skip = true;
                 return typed_as(hole);
             }
-            error(inout ck, "E1525", ex.start, ex.end);
+            error(
+                inout ck,
+                "E1525 checked indexing requires a ChunkSeq or Slice",
+                ex.start,
+                ex.end,
+            );
             return typed_as(hole);
         }
         return unhandled();
@@ -1565,7 +1763,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         return typed_as(hole);
     }
     if ex.m != 0 {
-        error(inout ck, "E0207", ex.start, ex.end);
+        type_arguments_error(inout ck, callee.y, ex.start, ex.end);
     }
     if op.code == SEQ_AS_SLICE {
         return typed_as(slice_view(inout ck, base, NONE32, NONE32));
@@ -1650,7 +1848,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     }
     let arity = seq_arity(op);
     if ex.n != arity {
-        error(inout ck, "E0207", ex.start, ex.end);
+        argument_count_error(inout ck, callee.y, arity, ex.n, ex.start, ex.end);
     } else if seq && !regional && grows && ex.m == 0 {
         check_realtime_allocation(inout ck, ex);
     }
@@ -1688,12 +1886,20 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
     for i in 0..w(ex.n) {
         let arg = actual_arg(in ck, ex, i);
         if seq_index_arg(op, i) {
-            by_value(inout ck, arg);
+            by_value(inout ck, arg, callee.y);
             arg_of_type(inout ck, arg.expr, u64_ty);
         } else if seq_source_arg(op, i) {
             let arg_ex = ck.ex(arg.expr);
             if arg.explicit && arg.pass != P_IN {
-                error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+                fail(
+                    inout ck,
+                    "E0308 $n borrows its source slice by 'in'",
+                    w(callee.y),
+                    0,
+                    0,
+                    arg_ex.start,
+                    arg_ex.end,
+                );
             }
             let ty = expr(inout ck, arg.expr);
             if !ck.skip {
@@ -1725,7 +1931,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
                 }
             }
         } else if c == SEQ_FIND_NOT_IN {
-            by_value(inout ck, arg);
+            by_value(inout ck, arg, callee.y);
             let want = if i < 2 {
                 u64_ty
             } else {
@@ -1737,11 +1943,11 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
         } else if c == SEQ_ATOMIC_STORE && i == w(arity) -% 1 {
             memory_order(inout ck, arg, callee.y, true);
         } else if byte_store && i == ATOMIC_STORE_VALUE {
-            by_value(inout ck, arg);
+            by_value(inout ck, arg, callee.y);
             let int_ty = wide_type(inout ck, op);
             arg_of_type(inout ck, arg.expr, int_ty);
         } else if c == SEQ_WIDE && i == 1 {
-            by_value(inout ck, arg);
+            by_value(inout ck, arg, callee.y);
             let int_ty = wide_type(inout ck, op);
             arg_of_type(inout ck, arg.expr, int_ty);
         } else if i < w(arity) {
@@ -1806,7 +2012,7 @@ pub fn seq_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
 // The order argument of an atomic `method`: a literal `MemoryOrder` that a
 // load (`store` false) or a store may use (manuscript section 14.4).
 fn memory_order(inout ck: Ck, arg: Arg, method: u32, store: bool) {
-    by_value(inout ck, arg);
+    by_value(inout ck, arg, method);
     let order = ck.ex(arg.expr);
     let refused = if store { LOAD_ACQUIRE } else { ORDER_RELEASE };
     let allowed = if store { ORDER_RELEASE } else { LOAD_ACQUIRE };
@@ -2115,7 +2321,7 @@ pub fn index_expr(inout ck: Ck, ex: Ex) -> u32 {
 pub fn seq_finish(inout ck: Ck, ex: Ex) -> u32 {
     let hole = ck.ctx.types.infer;
     if ex.m != 0 || ex.n != 1 {
-        error(inout ck, "E0207", ex.start, ex.end);
+        error(inout ck, "E0207 ChunkSeq::finish takes one sequence argument", ex.start, ex.end);
     }
     if ex.n == 0 {
         return ck.ctx.types.unit;
@@ -2124,7 +2330,12 @@ pub fn seq_finish(inout ck: Ck, ex: Ex) -> u32 {
         let arg = actual_arg(in ck, ex, i);
         let arg_ex = ck.ex(arg.expr);
         if i == 0 && arg.explicit && arg.pass != P_SINK {
-            error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+            error(
+                inout ck,
+                "E0308 ChunkSeq::finish consumes its sequence: pass it by 'sink'",
+                arg_ex.start,
+                arg_ex.end,
+            );
         }
         let ty = expr(inout ck, arg.expr);
         if i == 0 && !arg.explicit {
@@ -2134,7 +2345,15 @@ pub fn seq_finish(inout ck: Ck, ex: Ex) -> u32 {
             return hole;
         }
         if i == 0 && !is_seq(in ck, ty) && ty != hole {
-            error(inout ck, "E1525", arg_ex.start, arg_ex.end);
+            fail(
+                inout ck,
+                "E1525 ChunkSeq::finish expects a ChunkSeq, found '$t'",
+                w(ty),
+                0,
+                0,
+                arg_ex.start,
+                arg_ex.end,
+            );
         }
     }
     mark_partial(inout ck.facts, ex.start, ex.end);
@@ -2145,8 +2364,26 @@ pub fn seq_new(inout ck: Ck, ex: Ex, capacity: bool, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
     let arity: u32 = if capacity { 1 } else { 0 };
-    if ex.n != arity {
-        error(inout ck, "E0207", ex.start, ex.end);
+    if ex.n != arity && capacity {
+        fail(
+            inout ck,
+            "E0207 'ChunkSeq::with_capacity' expects $d arguments, found $d",
+            w(arity),
+            w(ex.n),
+            0,
+            ex.start,
+            ex.end,
+        );
+    } else if ex.n != arity {
+        fail(
+            inout ck,
+            "E0207 'ChunkSeq::new' expects $d arguments, found $d",
+            w(arity),
+            w(ex.n),
+            0,
+            ex.start,
+            ex.end,
+        );
     } else if capacity {
         check_realtime_allocation(inout ck, ex);
     }
@@ -2156,7 +2393,12 @@ pub fn seq_new(inout ck: Ck, ex: Ex, capacity: bool, expected: u32) -> u32 {
         let arg_ex = ck.ex(arg.expr);
         if i < w(arity) {
             if arg.explicit && arg.pass != P_IN {
-                error(inout ck, "E0308", arg_ex.start, arg_ex.end);
+                error(
+                    inout ck,
+                    "E0308 'ChunkSeq::with_capacity' takes this argument by value",
+                    arg_ex.start,
+                    arg_ex.end,
+                );
             }
             let ty = expr_expected(inout ck, arg.expr, u64_ty);
             if !ck.skip {
@@ -2176,10 +2418,20 @@ pub fn seq_new(inout ck: Ck, ex: Ex, capacity: bool, expected: u32) -> u32 {
     } else if ex.m == 0 && is_seq(in ck, expected) {
         seq_elem(in ck, expected)
     } else if ex.m == 0 {
-        error(inout ck, "E0208", ex.start, ex.end);
+        let template = if capacity {
+            "E0208 cannot infer the element type; write ChunkSeq::with_capacity[T](...)"
+        } else {
+            "E0208 cannot infer the element type; write ChunkSeq::new[T](...)"
+        };
+        error(inout ck, template, ex.start, ex.end);
         hole
     } else {
-        error(inout ck, "E0205", ex.start, ex.end);
+        let template = if capacity {
+            "E0205 'ChunkSeq::with_capacity' expects 1 type argument, found $d"
+        } else {
+            "E0205 'ChunkSeq::new' expects 1 type argument, found $d"
+        };
+        fail(inout ck, template, w(ex.m), 0, 0, ex.start, ex.end);
         hole
     };
     if ck.skip {
@@ -2312,7 +2564,7 @@ pub fn conversion_expr(inout ck: Ck, ex: Ex, conv: Conv, name: u32, operand: u32
         let settled = if conv.family == CONV_WIDEN && fits(known, conv.to, value) {
             conv.to
         } else {
-            default_of(known, value)
+            default_of(in ck.ctx.types, value)
         };
         let settled_ty = named(inout ck, settled);
         record(inout ck, operand, settled_ty);
@@ -2328,9 +2580,11 @@ pub fn conversion_expr(inout ck: Ck, ex: Ex, conv: Conv, name: u32, operand: u32
         float_to_integer(
             inout ck,
             ex,
+            name,
             conv.family == CONV_NARROW,
             conv.family == CONV_SATURATING,
             conv.to,
+            node.name,
             operand,
         );
         return to_ty;

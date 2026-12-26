@@ -1,0 +1,79 @@
+// The checks of L0603: an index outside a fixed array and a step of zero.
+use @vesper/ast::{ArgNode, Ast, EX_CALL, EX_NAME, ExprNode, expr_at, list_at, list_len, none};
+use @vesper/check-data::types::TyKind;
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/lint::checks::{CheckedRule, EmptyBoundsCheck, check_id};
+
+use @vesper-std/arena::idx_from_raw;
+
+use self::check_syntax::constant_of;
+use self::idioms::{IdiomFinding, add_finding};
+
+const EX_INDEX: u8 = 8;
+const STEP_BY: Str = "step_by";
+const STEP_BY_ARGUMENTS: u64 = 2;
+
+pub fn bounds_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind == EX_INDEX {
+        if out_of_bounds(in ast, in world, e) {
+            report(inout r#out, EmptyBoundsCheck::OutOfBoundsIndexing, fi, e);
+        }
+    } else if e.kind == EX_CALL && zero_step(in ast, e) {
+        report(inout r#out, EmptyBoundsCheck::IteratorStepByZero, fi, e);
+    }
+}
+
+// A fixed array is typed as a tuple of its length. Zero for any other value.
+fn array_length(in ast: Ast, in world: LintWorld, id: u32) -> i64 {
+    let base = expr_at(in ast, id);
+    let ty = world.l.ctx.world.expr_type(widen_u64(base.start), widen_u64(base.end));
+    if ty == none() {
+        0
+    } else {
+        let node = world.l.ctx.types.node(ty);
+        if node.kind == TyKind::Tuple {
+            node.n :> i64
+        } else {
+            0
+        }
+    }
+}
+
+fn out_of_bounds(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
+    match constant_of(in ast, e.b) {
+        Option::Some(index) => {
+            let length = array_length(in ast, in world, e.a);
+            length != 0 && index >= length
+        },
+        Option::None => false,
+    }
+}
+
+fn zero_step(in ast: Ast, e: ExprNode) -> bool {
+    let callee = expr_at(in ast, e.a);
+    if callee.kind != EX_NAME
+        || list_len(in ast, e.c) != STEP_BY_ARGUMENTS
+        || !lint_name_bytes(in ast, callee.a).as_slice().eq(in STEP_BY.as_bytes())
+    {
+        return false;
+    }
+    let stride = ast.args.get_or(
+        idx_from_raw[ArgNode](list_at(in ast, e.c, 1)),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
+    );
+    match constant_of(in ast, stride.expr) {
+        Option::Some(value) => value == 0,
+        Option::None => false,
+    }
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, e: ExprNode) {
+    let code = check_id(CheckedRule::EmptyBounds, slot);
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}

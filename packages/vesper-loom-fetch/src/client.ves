@@ -11,11 +11,12 @@ use @vesper/flux-tls::{
     tls_drain,
     tls_feed,
     tls_idle,
+    tls_refused_chain,
     tls_send,
     trust_pem,
     trust_store_new,
 };
-use @vesper/loom-os::{socket_close, unix_seconds};
+use @vesper/loom-os::{socket_close, system_root_for, unix_seconds};
 use self::http::{
     BAD_STATUS,
     COMPLETE,
@@ -33,6 +34,8 @@ use self::trust::Roots;
 use self::url::Url;
 
 const READ_CHUNK_BYTES: u64 = 16384;
+// The most PEM bytes of a root the system supplies.
+const MAX_ROOT_BYTES: u64 = 98304;
 // What a read left of the connection.
 const OPEN: u64 = 0;
 // The peer ended the stream, and for TLS said so with `close_notify`.
@@ -193,6 +196,7 @@ fn secure_connection(
     in url: Url,
     in roots: Roots,
     io_ms: u64,
+    inout missing: ChunkSeq[u8],
 ) -> Result[Connection, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
     let endpoint = endpoint_text(in url.host.as_slice(), url.port);
     let mut trust = trust_store_new(false);
@@ -215,8 +219,24 @@ fn secure_connection(
         },
     };
     let mut connection = Connection { fd, secure: true, io_ms, endpoint, tls };
-    let _ = handshake(inout connection)?;
-    Result::Ok(connection)
+    match handshake(inout connection) {
+        Result::Ok(_) => Result::Ok(connection),
+        Result::Err(error) => {
+            let mut der = ChunkSeq::new[u8]();
+            let mut spans = ChunkSeq::new[u64]();
+            tls_refused_chain(in connection.tls, inout der, inout spans);
+            if roots.system && !der.is_empty() {
+                system_root_for(
+                    in der.as_slice(),
+                    in spans.as_slice(),
+                    in name.as_slice(),
+                    MAX_ROOT_BYTES,
+                    inout missing,
+                );
+            }
+            Result::Err(error)
+        },
+    }
 }
 
 fn send_request(
@@ -337,6 +357,21 @@ pub fn exchange(
     in etag: Slice[u8],
     limits: Limits,
 ) -> Result[Response, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let mut missing = ChunkSeq::new[u8]();
+    exchange_over(fd, in url, in roots, in agent, in etag, limits, inout missing)
+}
+
+// `exchange`, which also names in `missing` a root the system supplies for a
+// server chain that `roots` does not reach.
+fn exchange_over(
+    fd: i32,
+    in url: Url,
+    in roots: Roots,
+    in agent: Str,
+    in etag: Slice[u8],
+    limits: Limits,
+    inout missing: ChunkSeq[u8],
+) -> Result[Response, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
     let Option::Some(host) = String::from_utf8(in url.host.as_slice()) else {
         return fail_fetch(in "invalid HTTP request target");
     };
@@ -355,7 +390,7 @@ pub fn exchange(
         return fail_fetch(in "invalid HTTP request target");
     }
     let mut connection = if url.secure {
-        secure_connection(fd, in url, in roots, limits.io_ms)?
+        secure_connection(fd, in url, in roots, limits.io_ms, inout missing)?
     } else {
         let endpoint = endpoint_text(in url.host.as_slice(), url.port);
         Connection { fd, secure: false, io_ms: limits.io_ms, endpoint, tls: tls_idle() }
@@ -365,7 +400,8 @@ pub fn exchange(
     reply
 }
 
-// A GET of `url` on a connection of its own.
+// A GET of `url` on a connection of its own, and on a second one when the
+// system supplies the root the first one missed.
 pub fn fetch(
     in url: Url,
     in roots: Roots,
@@ -373,8 +409,19 @@ pub fn fetch(
     in etag: Slice[u8],
     limits: Limits,
 ) -> Result[Response, FetchError] eff [Ffi[StdFs], Ffi[FetchSys], Ffi[Crypto]] {
+    let mut missing = ChunkSeq::new[u8]();
     let fd = dial(in url.host.as_slice(), url.port, limits.connect_ms)?;
-    let reply = exchange(fd, in url, in roots, in agent, in etag, limits);
+    let reply = exchange_over(fd, in url, in roots, in agent, in etag, limits, inout missing);
     socket_close(fd);
+    if missing.is_empty() {
+        return reply;
+    }
+    let mut pem = ChunkSeq::new[u8]();
+    pem.extend(in roots.pem.as_slice());
+    pem.extend(in missing.as_slice());
+    let extended = Roots { pem, system: false };
+    let again = dial(in url.host.as_slice(), url.port, limits.connect_ms)?;
+    let reply = exchange(again, in url, in extended, in agent, in etag, limits);
+    socket_close(again);
     reply
 }

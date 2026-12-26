@@ -6,6 +6,8 @@
 #include <sys/stat.h>
 
 #define BYTE_WEIGHT 1000
+/* `State::Done`. */
+#define LAST_STATE 5
 
 static uint64_t calls;
 
@@ -51,5 +53,8 @@ bool probe_flip(bool b) {
 }
 
 uint32_t probe_next(uint32_t state) {
+    if (state == LAST_STATE) {
+        errno = ERANGE;
+    }
     return state + 1;
 }

@@ -56,6 +56,10 @@ const PROJECTION_ASSOC: u64 = 2;
 // `ExprKind::Name`, `ExprKind::Call` and `ExprKind::Handle` of the AST.
 const EXPR_NAME: u8 = 2;
 const EXPR_CALL: u8 = 6;
+const EXPR_FIELD: u8 = 7;
+const TILED_SEQ_NAME: Str = "TiledSeq";
+const TILED_REGION_ARITY: u64 = 2;
+const TILED_REGION_ARG: u64 = 1;
 const EXPR_HANDLE: u8 = 16;
 // The region capability types and effect (`regions::BOX_TYPE`,
 // `regions::WATERMARK_TYPE`, `regions::REGION_EFFECT`) and the reserved
@@ -1141,6 +1145,18 @@ pub fn unscoped_generic(
             }
         }
     }
+    // The effect rows of the column arguments written as bare names.
+    let mut column_rows: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
+    let columns = column_type_args(in a);
+    for i in 0..columns.len() {
+        let node = columns.try_get(i).unwrap_or(0);
+        let t = type_at(in a, node);
+        if t.kind == TYPE_ROW {
+            column_rows.push(t.a);
+        } else {
+            projected.push(node);
+        }
+    }
     for i in 0..a.types.len() {
         let t = a.types.get_or(
             idx_from_raw[TypeNode](wrapping_u32(i)),
@@ -1162,6 +1178,9 @@ pub fn unscoped_generic(
     let region_rows = region_label_rows(in a);
     let mut labels: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
     for i in 0..a.effects.len() {
+        if contains32(in column_rows.as_slice(), wrapping_u32(i)) {
+            continue;
+        }
         let e = a.effects.get_or(
             idx_from_raw[EffectsNode](wrapping_u32(i)),
             EffectsNode { instances: 0, tail: none() },
@@ -1248,6 +1267,7 @@ pub fn unscoped_generic(
     return_vector[u32](inout ck.work.ids, sink tails);
     return_vector[u32](inout ck.work.ids, sink labels);
     return_vector[u32](inout ck.work.ids, sink traits);
+    return_vector[u32](inout ck.work.ids, sink column_rows);
     false
 }
 
@@ -1353,7 +1373,11 @@ fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
         if t.kind != TYPE_NAMED || list_len(in a, t.b) == 0 {
             continue;
         }
-        if !text_is(in a, t.a, REGION_BOX_NAME)
+        // The region argument of a handle is its first, of a `TiledSeq[T, r]`
+        // its second.
+        let tiled = text_is(in a, t.a, TILED_SEQ_NAME) && list_len(in a, t.b) == TILED_REGION_ARITY;
+        if !tiled
+            && !text_is(in a, t.a, REGION_BOX_NAME)
             && !text_is(in a, t.a, WATERMARK_NAME)
             && !text_is(in a, t.a, REGION_REF_NAME)
             && !text_is(in a, t.a, REGION_SLICE_NAME)
@@ -1363,16 +1387,16 @@ fn region_label_rows(in a: Ast) -> ChunkSeq[u32] {
         {
             continue;
         }
-        let first = type_at(in a, list_at(in a, t.b, 0));
-        if first.kind != TYPE_ROW {
+        let region = type_at(in a, list_at(in a, t.b, if tiled { TILED_REGION_ARG } else { 0 }));
+        if region.kind != TYPE_ROW {
             continue;
         }
         let e = a.effects.get_or(
-            idx_from_raw[EffectsNode](first.a),
+            idx_from_raw[EffectsNode](region.a),
             EffectsNode { instances: 0, tail: none() },
         );
         if e.tail != none() && list_len(in a, e.instances) == 0 {
-            rows.push(first.a);
+            rows.push(region.a);
         }
     }
     rows
@@ -1467,6 +1491,45 @@ fn label_scoped(in a: Ast, at: u64, name: u32) -> bool {
         }
     }
     false
+}
+
+// The methods and `TiledSeq::` paths whose type arguments name a column (and
+// a profile): `col_get[@mass]`, `load_tile_vec[Avx2, mass]`.
+const COL_GET_METHOD: Str = "col_get";
+const COL_SET_METHOD: Str = "col_set";
+const TILE_LOAD_METHOD: Str = "load_tile_vec";
+const COL_GET_PATH: Str = "TiledSeq::col_get";
+const COL_SET_PATH: Str = "TiledSeq::col_set";
+const TILE_LOAD_PATH: Str = "TiledSeq::load_tile_vec";
+
+// The type nodes written as the type arguments of a column operation of a
+// tiled sequence. A column is a field's name, not a type or a row variable,
+// and core typing checks it.
+pub fn column_type_args(in a: Ast) -> ChunkSeq[u32] {
+    let mut args = ChunkSeq::new[u32]();
+    for i in 0..a.exprs.len() {
+        let x = expr_at(in a, wrapping_u32(i));
+        if x.kind != EXPR_CALL || list_len(in a, x.b) == 0 {
+            continue;
+        }
+        let callee = expr_at(in a, x.a);
+        let columned = if callee.kind == EXPR_FIELD {
+            text_is(in a, callee.b, COL_GET_METHOD)
+                || text_is(in a, callee.b, COL_SET_METHOD)
+                || text_is(in a, callee.b, TILE_LOAD_METHOD)
+        } else {
+            callee.kind == EXPR_NAME
+                && (text_is(in a, callee.a, COL_GET_PATH)
+                    || text_is(in a, callee.a, COL_SET_PATH)
+                    || text_is(in a, callee.a, TILE_LOAD_PATH))
+        };
+        if columned {
+            for j in 0..list_len(in a, x.b) {
+                args.push(list_at(in a, x.b, j));
+            }
+        }
+    }
+    args
 }
 
 // Whether a lane count the source spells as a type is written anywhere but

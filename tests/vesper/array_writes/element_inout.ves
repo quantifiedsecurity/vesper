@@ -1,0 +1,211 @@
+// A fixed array element passed `inout` by an index that is no literal. The
+// callee writes the element itself, so what it writes stays written when it
+// fails. Run with `vesper test --engines all` (tests/vesper/README.md).
+
+struct Counters {
+    hits: [u64; 3],
+}
+
+fn add_to(inout x: u64, by: u64) {
+    x = wrapping_add(x, by);
+}
+
+fn halve(inout x: f64) {
+    x = x / 2.0;
+}
+
+fn bump_field(inout c: Counters, i: u64) eff [Fail[RuntimeError]] {
+    add_to(inout c.hits[i], 10)
+}
+
+fn add_then_fail(inout x: u64) -> u64 eff [Fail[RuntimeError]] {
+    x = wrapping_add(x, 10);
+    let none = [0u64];
+    let k = x;
+    none[k]
+}
+
+fn attempt(inout a: [u64; 3], i: u64) -> u64 {
+    handle Fail[RuntimeError] in {
+        add_then_fail(inout a[i])
+    } with {
+        return x => x,
+        raise(e, k) => 40,
+    }
+}
+
+// Answers `at`, so that a caller can show when it was evaluated.
+fn add_ten(inout x: u64, at: u64) -> u64 {
+    x = wrapping_add(x, 10);
+    at
+}
+
+// `a` ends as [19, 10, 8].
+fn at_computed_indices() -> u64 eff [Fail[RuntimeError]] {
+    let mut a = [1u64, 2, 3];
+    let mut i = 0u64;
+    i = wrapping_add(i, 2);
+    add_to(inout a[i], 5);
+    let by = a[2];
+    for j in 0..2 {
+        add_to(inout a[j], by);
+    }
+    i = 0;
+    let more = a[1];
+    add_to(inout a[i], more);
+    let first = a[0];
+    let second = a[1];
+    let third = a[2];
+    wrapping_add(wrapping_add(wrapping_mul(first, 10000), wrapping_mul(second, 100)), third)
+}
+
+fn through_a_field() -> u64 eff [Fail[RuntimeError]] {
+    let mut c = Counters { hits: [1, 2, 3] };
+    let mut i = 0u64;
+    i = wrapping_add(i, 1);
+    bump_field(inout c, i);
+    add_to(inout c.hits[i], 100);
+    c.hits[1]
+}
+
+fn of_floats() -> bool eff [Fail[RuntimeError]] {
+    let mut a = [8.0, 6.0];
+    let mut i = 0u64;
+    i = wrapping_add(i, 1);
+    halve(inout a[i]);
+    let first = a[0];
+    let second = a[1];
+    first == 8.0 && second == 3.0
+}
+
+fn kept_on_failure() -> u64 {
+    let mut a = [1u64, 2, 3];
+    let mut i = 0u64;
+    i = wrapping_add(i, 1);
+    let answer = attempt(inout a, i);
+    let written = a[1];
+    wrapping_add(wrapping_mul(answer, 100), written)
+}
+
+// The element is the one `i` names when the argument is reached, not when
+// the call happens.
+fn index_evaluated_first() -> u64 eff [Fail[RuntimeError]] {
+    let mut a = [1u64, 2, 3];
+    let mut i = 0u64;
+    let got = add_ten(inout a[i], {
+        i = 2;
+        i
+    });
+    let first = a[0];
+    let third = a[2];
+    wrapping_add(wrapping_add(wrapping_mul(got, 10000), wrapping_mul(first, 100)), third)
+}
+
+// Each pass reads the element before and after the call that writes it.
+fn repeated() -> u64 eff [Fail[RuntimeError]] {
+    let mut a = [0u64; 2];
+    let mut i = 0u64;
+    i = wrapping_add(i, 1);
+    let mut seen = 0u64;
+    for step in 0..3 {
+        let before = a[i];
+        add_to(inout a[i], 1);
+        let after = a[i];
+        let pair = wrapping_add(wrapping_mul(before, 10), after);
+        seen = wrapping_add(wrapping_mul(seen, 100), pair);
+    }
+    seen
+}
+
+fn past_the_end(i: u64) -> u64 {
+    let mut a = [1u64, 2, 3];
+    handle Fail[RuntimeError] in {
+        add_to(inout a[i], 1);
+        1
+    } with {
+        return x => x,
+        raise(e, k) => 40,
+    }
+}
+
+fn handled_computed_indices() -> u64 {
+    handle Fail[RuntimeError] in {
+        at_computed_indices()
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+fn handled_field() -> u64 {
+    handle Fail[RuntimeError] in {
+        through_a_field()
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+fn handled_floats() -> bool {
+    handle Fail[RuntimeError] in {
+        of_floats()
+    } with {
+        return x => x,
+        raise(e, k) => false,
+    }
+}
+
+fn handled_order() -> u64 {
+    handle Fail[RuntimeError] in {
+        index_evaluated_first()
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+fn handled_repeated() -> u64 {
+    handle Fail[RuntimeError] in {
+        repeated()
+    } with {
+        return x => x,
+        raise(e, k) => 0,
+    }
+}
+
+test {
+    @test
+    fn writes_the_element_at_a_computed_index() -> bool {
+        handled_computed_indices() == 191008
+    }
+
+    @test
+    fn writes_an_element_of_a_field() -> bool {
+        handled_field() == 112
+    }
+
+    @test
+    fn writes_a_float_element() -> bool {
+        handled_floats()
+    }
+
+    @test
+    fn keeps_the_write_of_a_callee_that_fails() -> bool {
+        kept_on_failure() == 4012
+    }
+
+    @test
+    fn evaluates_the_index_with_its_argument() -> bool {
+        handled_order() == 21103
+    }
+
+    @test
+    fn reads_the_write_back_in_a_loop() -> bool {
+        handled_repeated() == 11223
+    }
+
+    @test
+    fn an_index_past_the_length_raises() -> bool {
+        past_the_end(2) == 1 && past_the_end(3) == 40
+    }
+}

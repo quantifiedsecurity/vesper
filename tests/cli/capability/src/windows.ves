@@ -3,9 +3,13 @@ use @vesper-std/env::{os, os_windows, var};
 use @vesper-std/fs::{IoError, create_dir_all, write};
 use self::commands::{build, exited, invoke, join};
 
-const LIBC_VSYS: Str = "sys library LibC (target = \"@TARGET@\", abi = \"@ABI@\", link = \"dynamic\", name = \"c\", artifact = \"blake3:0000000000000000000000000000000000000000000000000000000000000000\") {\n    fn strlen(nocapture in s: CStr) -> ForeignVal[u64];\n    fn abs(x: i32) -> ForeignVal[i32];\n}";
-const LIBC_MAIN: Str = "pub fn main() -> u64 eff [Ffi[LibC]] {\n    // A `CStr` argument may hold a NUL, so the result is a `Result`.\n    let n = match LibC::strlen(in \"vesper\".as_bytes()) {\n        Result::Ok(n) => n,\n        Result::Err(_) => 100,\n    };\n    let a = LibC::abs(-30);\n    wrapping_add(n, wrapping_u64(a))\n}";
-const LIBC_MANIFEST: Str = "[package]\nname = \"@t/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\", \"Ffi[LibC]\"]\nvsys = [\"sys/libc.vsys\"]\n";
+const LIBC_VSYS: Str = "sys module libc capability LibC;\n\nlink system \"c\";\n\nfn strlen(in s: CStr) -> u64;\nfn abs(x: i32) -> i32;\n";
+const LIBC_MAIN: Str = "use self::sys::libc::{abs, strlen};\nuse @vesper/ffi::{c_str};\n\npub fn main() -> u64 eff [Ffi[LibC]] {\n    // A `CStr` holds no NUL, so making one can fail.\n    let n = match c_str(in \"vesper\".as_bytes()) {\n        Option::Some(s) => strlen(in s),\n        Option::None => 100,\n    };\n    let a = abs(-30);\n    wrapping_add(n, wrapping_u64(a))\n}\n";
+const LIBC_MANIFEST: Str = "[package]\nname = \"@t/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\", \"Fail\", \"Ffi[LibC]\"]\n\n[vsys.libc]\npath = \"sys/libc.vsys\"\n\n[dependencies]\n\"@vesper/ffi\" = { version = \"^0.1\", path = \"";
+const FFI_END: Str = "/packages/vesper-ffi\" }\n";
+// A Windows path separator, which a TOML basic string takes as an escape.
+const BACKSLASH: u8 = 92;
+const SLASH: u8 = 47;
 const TARGET: Str = "x86_64-pc-windows-msvc";
 const ARCH: Str = "PROCESSOR_ARCHITECTURE";
 const AMD64: Str = "AMD64";
@@ -22,6 +26,20 @@ fn native_target() -> bool eff [Ffi[StdEnv]] {
     }
 }
 
+// Appends `path` with `/` separators.
+fn push_path(inout text: String, in path: Str) {
+    let bytes = path.as_bytes();
+    let mut separated: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..bytes.len() {
+        let byte = bytes.try_get(i).unwrap_or(SLASH);
+        separated.push(if byte == BACKSLASH { SLASH } else { byte });
+    }
+    match String::from_utf8(in separated.as_slice()) {
+        Option::Some(joined) => text.push_str(in joined.as_str()),
+        Option::None => text.push_str(in path),
+    }
+}
+
 pub fn check(in compiler: Str, in dir: Str, in repo: Str) -> bool
     eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let app = join(in dir, in "app");
@@ -29,7 +47,11 @@ pub fn check(in compiler: Str, in dir: Str, in repo: Str) -> bool
     let sys = join(in app.as_str(), in "sys");
     create_dir_all(in src.as_str());
     create_dir_all(in sys.as_str());
-    write(in join(in app.as_str(), in "Loom.toml").as_str(), in LIBC_MANIFEST.as_bytes());
+    let mut manifest = String::new();
+    manifest.push_str(in LIBC_MANIFEST);
+    push_path(inout manifest, in repo);
+    manifest.push_str(in FFI_END);
+    write(in join(in app.as_str(), in "Loom.toml").as_str(), in manifest.as_bytes());
     write(in join(in sys.as_str(), in "libc.vsys").as_str(), in LIBC_VSYS.as_bytes());
     write(in join(in src.as_str(), in "main.ves").as_str(), in LIBC_MAIN.as_bytes());
     let exe = join(in dir, in "libc.exe");

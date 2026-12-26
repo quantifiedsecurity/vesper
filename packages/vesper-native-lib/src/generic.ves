@@ -1035,7 +1035,12 @@ pub fn graph_index(in rows: ChunkSeq[u32], name: u32) -> u64 {
 
 // The direct callees of graph `fi` that the program has graphs for, in
 // first-call order, without repeats (`instance_program`'s `functions`).
-fn callees(in p: Program, in rows_by_name: ChunkSeq[u32], fi: u64) -> ChunkSeq[u64] {
+fn callees(
+    in p: Program,
+    in names: Names,
+    in rows_by_name: ChunkSeq[u32],
+    fi: u64,
+) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let f = p.function(fi);
     for bi in f.b0..add(f.b0, f.bc) {
@@ -1045,18 +1050,20 @@ fn callees(in p: Program, in rows_by_name: ChunkSeq[u32], fi: u64) -> ChunkSeq[u
             if inst.op != Op::Call {
                 continue;
             }
-            let callee = graph_index(in rows_by_name, n32(p.op(inst.a)));
+            let name = n32(p.op(inst.a));
+            if names.has_prefix(name, in VTABLE_STUB.as_bytes()) {
+                for x in 0..p.fn_count() {
+                    if is_method_of(in names, p.function(x).name, name) && !holds(in r#out, x) {
+                        r#out.push(x);
+                    }
+                }
+                continue;
+            }
+            let callee = graph_index(in rows_by_name, name);
             if callee == NO_INSTANCE_PLAN {
                 continue;
             }
-            let mut seen = false;
-            for j in 0..r#out.len() {
-                if u64_of(in r#out.as_slice(), j) == callee {
-                    seen = true;
-                    break;
-                }
-            }
-            if !seen {
+            if !holds(in r#out, callee) {
                 r#out.push(callee);
             }
         }
@@ -1459,7 +1466,7 @@ fn instance_input(
     let text = instance_name(in c, p.function(fi).name, in vars);
     let name = c.names.intern(in text.as_slice());
     let subst_vars = vars.vars();
-    let mut all = callees(in p, in rows_by_name, fi);
+    let mut all = callees(in p, in c.names, in rows_by_name, fi);
     // A bound function is called, and named, by the instance.
     let bound = bound_graph(inout c.names, in c.types, in p, fi, in vars);
     let no_bound = bound_none();
@@ -1969,6 +1976,25 @@ const CALL_ARGS_AT: u64 = 2;
 const CALL_ARG_WORDS: u64 = 4;
 // The workers prelude's `parallel_for` (#7144).
 const WORKER_LOOP: Str = "parallel_for";
+// A vtable stub's name starts `vtable$` (`dyn_trait::VTABLE_STUB`), and a
+// method's is its stub's, this separator and the `self` type.
+pub const VTABLE_STUB: Str = "vtable$";
+const VTABLE_SEPARATOR: u8 = b'$';
+
+// Whether `name` is a method the vtable stub `stub` stands for.
+pub fn is_method_of(in names: Names, name: u32, stub: u32) -> bool {
+    let n = names.size(stub);
+    if names.size(name) <= n || names.byte(name, n) != VTABLE_SEPARATOR {
+        return false;
+    }
+    for i in 0..n {
+        if names.byte(name, i) != names.byte(stub, i) {
+            return false;
+        }
+    }
+    true
+}
+
 // A rename's words: the call instruction and its new callee.
 const RENAME_WORDS: u64 = 2;
 // A nested call's words (`nested_call_insts`): its instruction, target,
@@ -2182,6 +2208,18 @@ fn mini_scan(
                 continue;
             }
             let callee = n32(p.op(inst.a));
+            if c.names.has_prefix(callee, in VTABLE_STUB.as_bytes()) {
+                for x in 0..p.fn_count() {
+                    let name = p.function(x).name;
+                    if is_method_of(in c.names, name, callee)
+                        && mini_find(in m, name) == NONE_WORD
+                    {
+                        let none = ivars_new();
+                        let ok = mini_add(inout m, x, name, name, 0, in none);
+                    }
+                }
+                continue;
+            }
             let source = calls.function(callee);
             let row = graph_index(in rows_by_name, callee);
             if source == NONE32 || row == NO_INSTANCE_PLAN {

@@ -108,9 +108,9 @@ use @vesper/warp-tls::params::{ParamSpan, TransportParameterError};
 use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::RecoveryError;
 use @vesper/warp-tls::resumption::TicketError;
-use @vesper/warp-tls::retry::{RetryError, RetryKey};
+use @vesper/warp-tls::retry::{RetryError, abandon};
 use @vesper/warp-tls::space::SpaceError;
-use @vesper/warp-tls::wire::WireError;
+use @vesper/warp-tls::wire::{Preferences, WireError};
 use self::fixtures::{server_cert, server_key, test_ca};
 
 const SERVER_ID: Str = "server01";
@@ -326,10 +326,220 @@ fn flight(
     confirm_that(false);
 }
 
-// The server's flight after a HelloRetryRequest: the client installs its
-// second key share, then takes the rest of the flight.
+// What the client has not yet read of the datagram that readies its retry.
+copy struct Unread {
+    at: u64,
+    len: u64,
+}
+
+// From the client's retried hello to the server's answer to it. The server
+// resumes from `offered`, and the client reads until it is ready for its key.
+fn retried_exchange(
+    inout right: Channel,
+    inout server: QuicTls,
+    inout left: Channel,
+    inout client: QuicTls,
+    inout offered: Ticket,
+    in prefs: Preferences,
+    in remote: Slice[u8],
+    inout packet: Slice[u8],
+    now: u64,
+) -> Unread
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[ReceiveError],
+        Fail[FrameErr],
+        Fail[RecvErr],
+        Fail[BufferError],
+        Fail[RecoveryError],
+        Fail[WireError],
+        Fail[HandshakeError],
+        Fail[HdrErr],
+        Fail[AckErr],
+        Fail[ChannelError],
+        Fail[TransportParameterError],
+        Fail[TicketError],
+        Fail[ScenarioError]
+    ] {
+    flight(inout right, in server, inout left, inout client, Progress::ChannelDone, now);
+    flight(inout left, in client, inout right, inout server, Progress::ChannelDone, now +% MS);
+    confirm_that(right.progress == Progress::AcceptClient);
+    let proposed = channel_identity(in right);
+    confirm_that(proposed.as_slice().eq(in offered.identity.as_slice()));
+    confirm_that(channel_resume(
+        inout right,
+        inout server,
+        inout offered,
+        in prefs,
+        in remote,
+        RESUME_MS,
+    ));
+    let answered = now +% MS +% MS;
+    let mut len: u64 = 0;
+    let mut at: u64 = 0;
+    for _ in 0..HISTORY {
+        len = channel_send(inout right, in server, answered, inout packet);
+        at = 0;
+        while at < len && left.progress != Progress::RetryReady {
+            at = at +% channel_receive(inout left, inout client, inout packet[at..len], answered);
+        }
+        if len == 0 || left.progress == Progress::RetryReady {
+            break;
+        }
+    }
+    Unread { at, len }
+}
+
+// `retried_exchange`, or None where a packet was refused.
+fn retried_packets(
+    inout right: Channel,
+    inout server: QuicTls,
+    inout left: Channel,
+    inout client: QuicTls,
+    inout offered: Ticket,
+    in prefs: Preferences,
+    in remote: Slice[u8],
+    inout packet: Slice[u8],
+    now: u64,
+) -> Option[Unread]
+    eff [
+        Ffi[Crypto],
+        Fail[CryptoError],
+        Fail[WcErr],
+        Fail[SpaceError],
+        Fail[HandshakeError],
+        Fail[ChannelError],
+        Fail[TransportParameterError],
+        Fail[TicketError],
+        Fail[ScenarioError]
+    ] {
+    handle Fail[ReceiveError] in {
+        handle Fail[FrameErr] in {
+            handle Fail[RecvErr] in {
+                handle Fail[BufferError] in {
+                    handle Fail[RecoveryError] in {
+                        handle Fail[WireError] in {
+                            handle Fail[HdrErr] in {
+                                handle Fail[AckErr] in {
+                                    let unread = retried_exchange(
+                                        inout right,
+                                        inout server,
+                                        inout left,
+                                        inout client,
+                                        inout offered,
+                                        in prefs,
+                                        in remote,
+                                        inout packet,
+                                        now,
+                                    );
+                                    Option::Some(unread)
+                                } with {
+                                    return value => value,
+                                    raise(_, _) => Option::None[Unread](),
+                                }
+                            } with {
+                                return value => value,
+                                raise(_, _) => Option::None[Unread](),
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => Option::None[Unread](),
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => Option::None[Unread](),
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => Option::None[Unread](),
+                }
+            } with {
+                return value => value,
+                raise(_, _) => Option::None[Unread](),
+            }
+        } with {
+            return value => value,
+            raise(_, _) => Option::None[Unread](),
+        }
+    } with {
+        return value => value,
+        raise(_, _) => Option::None[Unread](),
+    }
+}
+
+// `retried_exchange`, or None where anything failed. The client's retry key is
+// live across it and a failure may not drop the key, so each one ends here.
+fn answered_retry(
+    inout right: Channel,
+    inout server: QuicTls,
+    inout left: Channel,
+    inout client: QuicTls,
+    inout offered: Ticket,
+    in prefs: Preferences,
+    in remote: Slice[u8],
+    inout packet: Slice[u8],
+    now: u64,
+) -> Option[Unread] eff [Ffi[Crypto]] {
+    handle Fail[CryptoError] in {
+        handle Fail[WcErr] in {
+            handle Fail[SpaceError] in {
+                handle Fail[HandshakeError] in {
+                    handle Fail[ChannelError] in {
+                        handle Fail[TransportParameterError] in {
+                            handle Fail[TicketError] in {
+                                handle Fail[ScenarioError] in {
+                                    retried_packets(
+                                        inout right,
+                                        inout server,
+                                        inout left,
+                                        inout client,
+                                        inout offered,
+                                        in prefs,
+                                        in remote,
+                                        inout packet,
+                                        now,
+                                    )
+                                } with {
+                                    return value => value,
+                                    raise(_, _) => Option::None[Unread](),
+                                }
+                            } with {
+                                return value => value,
+                                raise(_, _) => Option::None[Unread](),
+                            }
+                        } with {
+                            return value => value,
+                            raise(_, _) => Option::None[Unread](),
+                        }
+                    } with {
+                        return value => value,
+                        raise(_, _) => Option::None[Unread](),
+                    }
+                } with {
+                    return value => value,
+                    raise(_, _) => Option::None[Unread](),
+                }
+            } with {
+                return value => value,
+                raise(_, _) => Option::None[Unread](),
+            }
+        } with {
+            return value => value,
+            raise(_, _) => Option::None[Unread](),
+        }
+    } with {
+        return value => value,
+        raise(_, _) => Option::None[Unread](),
+    }
+}
+
+// The rest of the server's flight after a HelloRetryRequest, once the client
+// has installed its second key share.
 fn retried_flight(
-    inout from.{
+    inout right.{
         credit,
         failure.code,
         failure.expires_ns,
@@ -349,10 +559,11 @@ fn retried_flight(
         token,
         validated
     }: Channel,
-    in tx: QuicTls,
-    inout to: Channel,
-    inout rx: QuicTls,
-    sink pending: RetryKey,
+    in server: QuicTls,
+    inout left: Channel,
+    inout client: QuicTls,
+    inout packet: Slice[u8],
+    unread: Unread,
     now: u64,
 )
     eff [
@@ -372,25 +583,11 @@ fn retried_flight(
         Fail[ChannelError],
         Fail[ScenarioError]
     ] {
-    let mut packet = zeros(MTU);
-    let mut len: u64 = 0;
-    let mut at: u64 = 0;
-    for _ in 0..HISTORY {
-        len = channel_send(inout from, in tx, now, inout packet.as_slice_mut());
-        at = 0;
-        while at < len && to.progress != Progress::RetryReady {
-            at = at
-                +% channel_receive(inout to, inout rx, inout packet.as_slice_mut()[at..len], now);
-        }
-        if len == 0 || to.progress == Progress::RetryReady {
-            break;
-        }
+    let mut at = unread.at;
+    while at < unread.len {
+        at = at +% channel_receive(inout left, inout client, inout packet[at..unread.len], now);
     }
-    channel_finish_retry(inout to, inout rx, sink pending, now);
-    while at < len {
-        at = at +% channel_receive(inout to, inout rx, inout packet.as_slice_mut()[at..len], now);
-    }
-    flight(inout from, in tx, inout to, inout rx, Progress::ChannelDone, now);
+    flight(inout right, in server, inout left, inout client, Progress::ChannelDone, now);
 }
 
 // Lose everything the client has, and return when its probe timer fires.
@@ -863,23 +1060,37 @@ fn handshake(
                 Progress::RetryRequested,
                 now,
             );
+            let mut packet = zeros(MTU);
             let pending = channel_begin_retry(inout left, inout client, now);
-            flight(inout right, in server, inout left, inout client, Progress::ChannelDone, now);
-            now = now +% MS;
-            flight(inout left, in client, inout right, inout server, Progress::ChannelDone, now);
-            now = now +% MS;
-            confirm_that(right.progress == Progress::AcceptClient);
-            let proposed = channel_identity(in right);
-            confirm_that(proposed.as_slice().eq(in offered.identity.as_slice()));
-            confirm_that(channel_resume(
+            match answered_retry(
                 inout right,
                 inout server,
+                inout left,
+                inout client,
                 inout offered,
                 in prefs,
                 in remote.as_slice(),
-                RESUME_MS,
-            ));
-            retried_flight(inout right, in server, inout left, inout client, sink pending, now);
+                inout packet.as_slice_mut(),
+                now,
+            ) {
+                Option::Some(unread) => {
+                    now = now +% MS +% MS;
+                    channel_finish_retry(inout left, inout client, sink pending, now);
+                    retried_flight(
+                        inout right,
+                        in server,
+                        inout left,
+                        inout client,
+                        inout packet.as_slice_mut(),
+                        unread,
+                        now,
+                    );
+                },
+                Option::None => {
+                    abandon(sink pending);
+                    confirm_that(false);
+                },
+            }
             true
         },
         Option::None => {
@@ -1197,8 +1408,8 @@ fn rebind(
     confirm_that(register_refused(inout listener));
     step(inout pair);
     confirm_that(migration_refused(inout pair.server.svc.endpoint, pair.now));
-    confirm_that(endpoint_destination_sequence(in pair.client.svc.endpoint) == 0);
-    confirm_that(endpoint_destination_sequence(in pair.server.svc.endpoint) == 0);
+    confirm_that(endpoint_destination_sequence(in pair.client.svc.endpoint) == Option::Some(0));
+    confirm_that(endpoint_destination_sequence(in pair.server.svc.endpoint) == Option::Some(0));
     let mut reset = filled(RESET_PREFIX_BYTES, RESET_PREFIX_FILL);
     reset.extend(in server_token.as_slice());
     confirm_that(endpoint_reset_matches(in pair.client.svc.endpoint, in reset.as_slice()));
@@ -1268,8 +1479,12 @@ fn rebind(
     confirm_that(retried);
     confirm_that(endpoint_current(in pair.client.svc.endpoint) == NEXT_PATH);
     confirm_that(endpoint_current(in pair.server.svc.endpoint) == NEXT_PATH);
-    confirm_that(endpoint_destination_sequence(in pair.client.svc.endpoint) == NEXT_ID_SEQUENCE);
-    confirm_that(endpoint_destination_sequence(in pair.server.svc.endpoint) == NEXT_ID_SEQUENCE);
+    confirm_that(
+        endpoint_destination_sequence(in pair.client.svc.endpoint) == Option::Some(NEXT_ID_SEQUENCE)
+    );
+    confirm_that(
+        endpoint_destination_sequence(in pair.server.svc.endpoint) == Option::Some(NEXT_ID_SEQUENCE)
+    );
     step(inout pair);
     endpoint_sync(in pair.server.svc.endpoint, inout listener, owner);
     let fresh = listener_register(inout listener, in SERVER_ID.as_bytes(), in "".as_bytes());

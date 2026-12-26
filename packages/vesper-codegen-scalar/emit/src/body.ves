@@ -10,7 +10,7 @@ use @vesper/codegen-control-emit::{
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-numeric::boxes::define_box_runtime;
 use @vesper/codegen-numeric::scalable::{scalable_lane_op, scalable_slice_io, scalable_supported};
-use @vesper/codegen-numeric::shapes::elem_bits;
+use @vesper/codegen-numeric::shapes::{E_U8, chunk_ty, elem_bits};
 use @vesper/codegen-numeric::vector::{vector_lane_op, vector_slice_full, vector_slice_io};
 use @vesper/codegen-numeric::x86::x86_supported;
 use @vesper/codegen-seq::{
@@ -152,6 +152,7 @@ use @vesper/cranelift-native::api::{
     ins_ineg,
     ins_ireduce,
     ins_ishl,
+    ins_isplit,
     ins_istore16,
     ins_istore32,
     ins_istore8,
@@ -233,7 +234,7 @@ use @vesper/cranelift-native::clif_fork::{
     FORK_MID_MARK,
     FORK_SERIAL_MARK,
 };
-use @vesper/cranelift-native::codes::{Bin, Cv, FloatCc, Overflow, TyCode, Un};
+use @vesper/cranelift-native::codes::{Bin, Cv, FloatCc, MemFlag, Overflow, TyCode, Un};
 use @vesper/ffi-emit::{
     CWSTR_UNIT_BYTES,
     foreign_cstr_list,
@@ -271,6 +272,8 @@ use super::wide::{
     wide_negation_overflow,
     wide_result,
     wide_shift_by,
+    wide_shift_checked,
+    wide_shift_op,
 };
 // The `body` hook's emission (#2094, parts 6a-6c of #1509): a whole scalar
 // function's body on the lent builder, from @vesper/codegen-scalar's body
@@ -410,6 +413,9 @@ pub const CK_SUB: u64 = 2;
 pub const CK_MUL: u64 = 3;
 pub const CK_DIV: u64 = 4;
 pub const CK_REM: u64 = 5;
+// Shifts, which only a compound write names.
+const CK_SHL: u64 = 6;
+const CK_SHR: u64 = 7;
 // Checked shifts and negation carry a Fail[ArithOverflow] raise descriptor.
 const INTEGER_CHECKED: u64 = 1;
 const SHIFT_WRAPPING: u64 = 2;
@@ -429,11 +435,17 @@ const INST_RAISE: u64 = 44;
 const INST_INOUT_CALL: u64 = 48;
 const ARG_IN: u64 = 0;
 const ARG_INOUT: u64 = 1;
+// The planner's `READ_VECTOR_COPY`, and the bytes of one vector chunk.
+const READ_VECTOR_COPY: u64 = 4294967296;
+const VECTOR_CHUNK_BYTES: u64 = 16;
 const ARG_PLACE: u64 = 2;
 // An argument passed from its `ir_temp` copied into fresh storage: a
 // slice view with no place lent `inout` (#2653), or a struct handed on
 // `sink`.
 const ARG_COPY: u64 = 3;
+// A fixed array element lent `inout`: the index, the local, its path's
+// field offsets and the element's stride (the planner's `ARG_ELEMENT`).
+const ARG_ELEMENT: u64 = 4;
 // `codegen_swap::body::FAIL_CALL` and `STATUS_CALL`, the flags of a callee
 // word above its 32-bit `FuncId`.
 const FAIL_CALL: u64 = 4294967296;
@@ -499,6 +511,15 @@ const INST_CLOSURE_CALL: u64 = 143;
 // An indirect call of a closure chosen at run time (@vesper/codegen-scalar
 // `INST_DISPATCH`).
 const INST_DISPATCH: u64 = 163;
+// `codegen_scalar::body::INST_DYN_DISPATCH` and how it binds a method's
+// `self`: the address of the boxed value, a copy of it in fresh storage, or
+// the loaded scalar.
+const INST_DYN_DISPATCH: u64 = 175;
+const SELF_ADDRESS: u64 = 0;
+const SELF_COPY: u64 = 1;
+const SELF_VALUE: u64 = 2;
+const SELF_TAKEN: u64 = 3;
+const SELF_LENT: u64 = 4;
 // A call that passes function values as records' addresses, and a call of
 // such a value (body.ves of @vesper/codegen-scalar).
 const INST_FN_ARGS: u64 = 167;
@@ -608,6 +629,7 @@ const SHAPE_ENUM: u64 = 5;
 // An element write that only stores (@vesper/codegen-scalar's `AW_STORE`);
 // a compound one names `CK_ADD`, `CK_SUB` or `CK_MUL`.
 const AW_STORE: u64 = 0;
+const AW_OP: u64 = 4;
 const TABLE_READ_ONLY: u64 = 1;
 const INDEX_RAISES: u64 = 1;
 const INDEX_UNCHECKED: u64 = 2;
@@ -997,6 +1019,9 @@ const INST_ARM_TEMP: u64 = 161;
 const INST_ARM_DROP_BOXED: u64 = 164;
 // `codegen_scalar::box_drops::INST_FREE_SLOT`.
 const INST_FREE_SLOT: u64 = 173;
+// `codegen_scalar::box_drops::INST_FREE_FIELD`, with `INST_DROP_BOXED`'s
+// operands.
+const INST_FREE_FIELD: u64 = 174;
 const INST_DISARM_TEMPS: u64 = 162;
 // The words of one armed temporary: its value id, then where its drop tree
 // starts in `abort_trees` and how long it is.
@@ -1097,6 +1122,8 @@ const ATOMIC_ORDERS: u64 = 1;
 const ATOMIC_CAS_ORDERS: u64 = 2;
 const INST_READ_FIELD_COPY: u64 = 36;
 const INST_WRITE_FIELD: u64 = 37;
+// A compound assignment of a scalar field.
+const INST_FIELD_OP: u64 = 176;
 // `INST_WRITE_FIELD`'s `drop_old` word: free the field's old sequence handle.
 const WRITE_FREE_OLD: u64 = 1;
 const WRITE_DROP_TREE: u64 = 2;
@@ -1191,6 +1218,8 @@ const WOP_FADD: u64 = 11;
 const WOP_FSUB: u64 = 12;
 const WOP_FMUL: u64 = 13;
 const WOP_FDIV: u64 = 14;
+// A compound write whose own words follow (`compound_value`).
+const WOP_CHECKED: u64 = 15;
 // The planner's mark on a float sub-operation or write operation of
 // `eff [ConstDenorm]` code (../src/body.ves).
 const FLOAT_FLUSH: u64 = 4294967296;
@@ -1317,6 +1346,13 @@ pub const WBIN_SAT_MUL: u64 = 29;
 pub const WBIN_SHL_BY: u64 = 30;
 pub const WBIN_USHR_BY: u64 = 31;
 pub const WBIN_SSHR_BY: u64 = 32;
+// A `<<` or `>>` of a wide integer by an amount that may be out of range: a
+// raise descriptor follows the instruction.
+pub const WBIN_SHL_CHECKED: u64 = 33;
+pub const WBIN_USHR_CHECKED: u64 = 34;
+pub const WBIN_SSHR_CHECKED: u64 = 35;
+// The bits of a wide integer.
+const WIDE_BITS: u64 = 128;
 // The 32-bit digits of `wide_div_words` (`Codegen::wide_div_words`): a
 // digit's bits, its base and mask, and the 64-bit word's top bit index.
 pub const DIGIT_BITS: i64 = 32;
@@ -2180,7 +2216,24 @@ fn body_coerce(inout b.{raw}: Builder, v: Value, kind: u64, optimize: bool) -> V
 
 fn body_operand(inout b.{raw}: Builder, var: Var, kind: u64, optimize: bool) -> Value {
     let v = use_var(inout b, var);
+    if kind > READ_VECTOR_COPY {
+        return vector_copy(inout b, v, kind -% READ_VECTOR_COPY);
+    }
     body_coerce(inout b, v, kind, optimize)
+}
+
+// The address of a fresh copy of the `bytes` bytes of vectors at `from`, a
+// chunk at a time.
+fn vector_copy(inout b.{raw}: Builder, from: Value, bytes: u64) -> Value {
+    let slot = create_stack_slot(inout b, wrapping_u32(bytes), SLOT_ALIGN_SHIFT);
+    let to = ins_stack_addr(inout b, ty_i64(), slot, 0);
+    let chunk = Ty { code: chunk_ty(E_U8) };
+    for k in 0..bytes / VECTOR_CHUNK_BYTES {
+        let offset = wrapping_i32(k *% VECTOR_CHUNK_BYTES);
+        let part = ins_load(inout b, chunk, MemFlag::LittleEndian, from, offset);
+        ins_store(inout b, MemFlag::LittleEndian, part, to, offset);
+    }
+    to
 }
 
 // The Cranelift type of an atomic cell `bits` wide.
@@ -2229,6 +2282,34 @@ fn zeroed(inout b.{raw}: Builder, lane: u64) -> u32 {
     var.id
 }
 
+// The scalar `self` at `data`, loaded as `store` wrote it: the value kind of
+// a scalar, or `STORE_AGGREGATE` and the size of a struct held as its one
+// field.
+fn load_stored(inout b.{raw}: Builder, data: Value, store: u64) -> Value {
+    let kind = if store >= STORE_AGGREGATE { 0 } else { store };
+    let bits = if store >= STORE_AGGREGATE {
+        (store -% STORE_AGGREGATE) *% BYTE_BITS
+    } else {
+        word_kind_bits(kind)
+    };
+    if bits >= WORD_BITS {
+        return ins_load(inout b, ty_i64(), PLAIN, data, 0);
+    }
+    let narrow = if bits == BYTE_BITS {
+        ty_i8()
+    } else if bits == SHORT_BITS {
+        ty_i16()
+    } else {
+        ty_i32()
+    };
+    let low = ins_load(inout b, narrow, PLAIN, data, 0);
+    if kind == KIND_I8 || kind == KIND_I16 || kind == KIND_I32 {
+        ins_sextend(inout b, ty_i64(), low)
+    } else {
+        ins_uextend(inout b, ty_i64(), low)
+    }
+}
+
 fn has_call(in list: ChunkSeq[u64], idx: u64) -> bool {
     for k in 0..list.len() {
         if at64(in list.as_slice(), k) == idx {
@@ -2239,6 +2320,17 @@ fn has_call(in list: ChunkSeq[u64], idx: u64) -> bool {
 }
 
 // `Codegen::binary`'s guarded signed 64-bit division (`i64::MIN / -1` wraps).
+// Whether a shift amount is not below `bits` (negative amounts are huge
+// unsigned); `high` is a 128-bit amount's high word, else invalid.
+fn shift_out_of_range(inout b.{raw}: Builder, bits: u64, amount: Value, high: Value) -> Value {
+    let bad = ins_icmp_imm(inout b, cc_uge(), amount, wrapping_i64(bits));
+    if is_invalid(high) {
+        return bad;
+    }
+    let set = ins_icmp_imm(inout b, cc_ne(), high, 0);
+    ins_bor(inout b, bad, set)
+}
+
 fn emit_sdiv_guarded(inout b.{raw}: Builder, lhs: Value, rhs: Value) -> Value {
     let is_min = ins_icmp_imm(inout b, cc_eq(), lhs, I64_MIN_IMM);
     let minus_one = ins_icmp_imm(inout b, cc_eq(), rhs, -1);
@@ -3263,30 +3355,7 @@ impl Body {
             return FuncId { id: invalid() };
         }
         let data = block_param(inout h, entry, 0);
-        // A struct held as its one field is stored by its size.
-        let kind = if store >= STORE_AGGREGATE { 0 } else { store };
-        let bits = if store >= STORE_AGGREGATE {
-            (store -% STORE_AGGREGATE) *% BYTE_BITS
-        } else {
-            word_kind_bits(kind)
-        };
-        let value = if bits >= WORD_BITS {
-            ins_load(inout h, ty_i64(), PLAIN, data, 0)
-        } else {
-            let narrow = if bits == BYTE_BITS {
-                ty_i8()
-            } else if bits == SHORT_BITS {
-                ty_i16()
-            } else {
-                ty_i32()
-            };
-            let low = ins_load(inout h, narrow, PLAIN, data, 0);
-            if kind == KIND_I8 || kind == KIND_I16 || kind == KIND_I32 {
-                ins_sextend(inout h, ty_i64(), low)
-            } else {
-                ins_uextend(inout h, ty_i64(), low)
-            }
-        };
+        let value = load_stored(inout h, data, store);
         let mut args = checkout(inout self.free_ids);
         args.push(value.id);
         for k in 1..count {
@@ -3314,7 +3383,7 @@ impl Body {
     // the slot's signature. The slot is the low bits of the callee `word`.
     fn dyn_call(
         inout self,
-        inout b.{raw}: Builder,
+        inout b: Builder,
         inout m: Module,
         inout w: Words,
         in temps: ChunkSeq[u32],
@@ -3336,6 +3405,16 @@ impl Body {
         let lane = w.next();
         // The receiver is read again when it names a whole local.
         let reread = w.next();
+        // A method that only fails takes a failure record last, as a
+        // direct call of a `fail_only` function does (§7.3).
+        let fails = (word & FAIL_CALL) != 0;
+        let status_call = (word & STATUS_CALL) != 0;
+        let mut record = Value { id: invalid() };
+        if fails {
+            let size = w.next();
+            record = self.alloc_record(inout b, in m, size, status_call);
+            args.push(record.id);
+        }
         let block = if reread == NONE64 {
             Value { id: at32(in args.as_slice(), 0) }
         } else {
@@ -3358,19 +3437,217 @@ impl Body {
             let _ = args.try_set(0, data.id);
         }
         sig_param(inout m, sig, module_pointer_type(in m));
-        for k in 1..n {
+        for k in 1..args.len() {
             let v = Value { id: at32(in args.as_slice(), k) };
             sig_param(inout m, sig, value_type(inout b, v));
         }
         sig_return(inout m, sig, lane_type(lane));
+        if status_call {
+            sig_return(inout m, sig, ty_i64());
+        }
         let sig_ref = import_signature(inout b, in m, sig);
         let _ = ins_call_indirect(inout b, sig_ref, target, in args.as_slice());
         recycle(inout self.free_ids, sink args);
         let result = inst_result(inout b, 0);
-        // The method owned the value; the block it was in is freed here.
+        let tag = if !fails {
+            Value { id: invalid() }
+        } else if status_call {
+            inst_result(inout b, 1)
+        } else {
+            ins_load(inout b, ty_i64(), PLAIN, record, 0)
+        };
+        // The method owned the value; the block it was in is freed here,
+        // before a failure leaves the caller (§7.3).
         if (word & DYN_SINK) != 0 && !self.box_free(inout b, inout m, block) {
             return Value { id: invalid() };
         }
+        if fails && !self.reraise(inout b, inout m, inout w, record, tag) {
+            return Value { id: invalid() };
+        }
+        result
+    }
+
+    // A call through a boxed receiver whose methods are expanded here for
+    // their handled effects (§7.3): the box's vtable address is compared
+    // with each method's, the one that matches runs under the handlers in
+    // scope with its `self` bound to the boxed value, and an unknown vtable
+    // traps. The words are `INST_DYN_DISPATCH`'s; `ops` holds the receiver,
+    // then the operands of the other arguments.
+    fn dyn_dispatch(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        in ops: ChunkSeq[u64],
+        n: u64,
+    ) -> Value {
+        let call_idx = w.next();
+        let reread = w.next();
+        if call_idx >= self.callees.len() || n == 0 {
+            return Value { id: invalid() };
+        }
+        let mut temps = checkout(inout self.free_ids);
+        for k in 0..n {
+            let arg = self.value(at64(in ops.as_slice(), k));
+            let kept = temp(inout b, arg);
+            self.tag_note_def(kept.id, arg);
+            temps.push(kept.id);
+        }
+        self.early_temps.clear();
+        let block = if reread == NONE64 {
+            use_var(inout b, Var { id: at32(in temps.as_slice(), 0) })
+        } else {
+            self.use_local(inout b, reread)
+        };
+        // The other arguments are lent once, before any compare; only `self`
+        // differs between the methods.
+        let count = w.next();
+        let mut args = checkout(inout self.free_ids);
+        let mut loans = checkout(inout self.free_words);
+        args.push(invalid());
+        loans.push(NONE64);
+        let mut ti: u64 = 1;
+        for _ in 0..count {
+            let tag = w.next();
+            if tag == ARG_INOUT {
+                let local = w.next();
+                let _ = w.next();
+                if local >= self.locals.len() {
+                    return Value { id: invalid() };
+                }
+                loans.push(local);
+                args.push(invalid());
+                continue;
+            }
+            loans.push(NONE64);
+            if !self.lend_arg(inout b, in m, inout w, tag, in temps, n, inout ti, inout args) {
+                return Value { id: invalid() };
+            }
+        }
+        recycle(inout self.free_ids, sink temps);
+        // The method's parameters: `self`, then the lent arguments, of which
+        // the ones lent `inout` from a local have no operand.
+        let params = count +% 1;
+        if ti != n || args.len() != params {
+            return Value { id: invalid() };
+        }
+        let lane = w.next();
+        let methods = w.next();
+        let table = ins_load(inout b, ty_i64(), mem_trusted(), block, 0);
+        let data = ins_iadd_imm(inout b, block, wrapping_i64(BOXED_HEADER));
+        let join = create_block(inout b);
+        let result = append_block_param(inout b, join, lane_type(lane));
+        for _ in 0..methods {
+            let length = w.next();
+            let end = w.at +% length;
+            let slot = w.next();
+            if slot >= self.callees.len() {
+                return Value { id: invalid() };
+            }
+            // A method no box of the program holds is left out.
+            let site = at64(in self.callees.as_slice(), slot);
+            if site == NO_CALLEE {
+                w.at = end;
+                continue;
+            }
+            let mode = w.next();
+            let store = w.next();
+            let size = w.next();
+            let hash = w.next();
+            let drop_hash = w.next();
+            let tree_len = w.next();
+            let mut tree = checkout(inout self.free_words);
+            for _ in 0..tree_len {
+                tree.push(w.next());
+            }
+            let expected = self.dyn_table(
+                inout b,
+                inout m,
+                site & ~VTABLE_SITE,
+                hash,
+                size,
+                drop_hash,
+                in tree.as_slice(),
+                store,
+            );
+            recycle(inout self.free_words, sink tree);
+            if is_invalid(expected) {
+                return Value { id: invalid() };
+            }
+            let hit = create_block(inout b);
+            let miss = create_block(inout b);
+            let same = ins_icmp(inout b, cc_eq(), table, expected);
+            ins_brif0(inout b, same, hit, miss);
+            switch_to_block(inout b, hit);
+            let receiver = if mode == SELF_ADDRESS {
+                data
+            } else if mode == SELF_COPY {
+                let bytes = store -% STORE_AGGREGATE;
+                let copy = self.storage(inout b, in m, bytes);
+                copy_bytes(inout b, data, copy, bytes);
+                copy
+            } else if mode == SELF_VALUE || mode == SELF_TAKEN || mode == SELF_LENT {
+                load_stored(inout b, data, store)
+            } else {
+                return Value { id: invalid() };
+            };
+            // A method that takes `self` `sink` owns the value; the block it
+            // was in is freed before the method can leave (§7.3).
+            if (mode == SELF_COPY || mode == SELF_TAKEN)
+                && !self.box_free(inout b, inout m, block)
+            {
+                return Value { id: invalid() };
+            }
+            let mut outer_names = checkout(inout self.free_words);
+            let mut outer_slots = checkout(inout self.free_words);
+            swap(inout outer_names, inout self.snames);
+            swap(inout outer_slots, inout self.sslots);
+            for k in 0..params {
+                let local = at64(in loans.as_slice(), k);
+                let name = w.next();
+                if k == 0 && mode == SELF_LENT {
+                    // The box holds the parameter's home, so writes reach it.
+                    let ty = value_type(inout b, receiver);
+                    let var = declare_var(inout b, ty);
+                    def_var(inout b, var, receiver);
+                    let address = declare_var(inout b, ty_i64());
+                    def_var(inout b, address, data);
+                    let slot_of = self.new_slot(var.id, 0, address.id, true);
+                    self.snames.push(name);
+                    self.sslots.push(slot_of);
+                } else if local == NONE64 {
+                    let bound = if k == 0 {
+                        receiver
+                    } else {
+                        Value { id: at32(in args.as_slice(), k) }
+                    };
+                    self.bind_param(inout b, name, bound);
+                } else {
+                    let var = at32(in self.locals.as_slice(), local);
+                    let address = at32(in self.addresses.as_slice(), local);
+                    let slot_of = self.new_slot(var, 0, address, true);
+                    self.snames.push(name);
+                    self.sslots.push(slot_of);
+                }
+            }
+            let value = self.nested(inout b, inout m, inout w);
+            swap(inout outer_names, inout self.snames);
+            swap(inout outer_slots, inout self.sslots);
+            recycle(inout self.free_words, sink outer_names);
+            recycle(inout self.free_words, sink outer_slots);
+            if is_invalid(value) || w.at != end {
+                return Value { id: invalid() };
+            }
+            let mut joined = checkout(inout self.free_ids);
+            joined.push(value.id);
+            ins_jump(inout b, join, in joined.as_slice());
+            recycle(inout self.free_ids, sink joined);
+            switch_to_block(inout b, miss);
+        }
+        ins_trap(inout b, trap_user(INDIRECT_TRAP));
+        recycle(inout self.free_ids, sink args);
+        recycle(inout self.free_words, sink loans);
+        switch_to_block(inout b, join);
         result
     }
 
@@ -6147,21 +6424,129 @@ impl Body {
 
     // `Codegen::shift`'s range test of a checked `<<` or `>>` amount:
     // `Fail[ArithOverflow]` (the raise descriptor next in `w`) when it is
-    // not below the kind's width (negative amounts are huge unsigned).
+    // not below `bits`, the shifted kind's width (negative amounts are huge
+    // unsigned). `high` is the high word of a 128-bit amount, whose low word
+    // is `amount`, and invalid for a one-word amount.
     fn shift_range(
         inout self,
         inout b: Builder,
         inout m: Module,
         inout w: Words,
-        ik: u64,
+        bits: u64,
         amount: Value,
+        high: Value,
     ) -> bool {
         let index = w.next();
         let size = w.next();
         let tag = w.next();
-        let bits = wrapping_i64(word_kind_bits(ik));
-        let bad = ins_icmp_imm(inout b, cc_uge(), amount, bits);
+        let bad = shift_out_of_range(inout b, bits, amount, high);
         self.raising(inout b, inout m, inout w, bad, true, index, size, tag)
+    }
+
+    // What a compound write of operator `wop` stores: the place's `old`
+    // value combined with `rhs`. Invalid when the module refuses a raise.
+    fn compound(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        wop: u64,
+        old: Value,
+        rhs: Value,
+    ) -> Value {
+        if wop == WOP_CHECKED {
+            self.compound_checked(inout b, inout m, inout w, old, rhs)
+        } else {
+            emit_write_op(inout b, wop, old, rhs)
+        }
+    }
+
+    // A `WOP_CHECKED` write, whose words are next in `w`: `CK_*`, the
+    // place's kind, the divisor raise of a partial `/=` or `%=`, the raise
+    // of a possible overflow or shift amount out of range; then the
+    // operation, as `INST_CHECKED` does it.
+    fn compound_checked(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        old: Value,
+        rhs: Value,
+    ) -> Value {
+        let op = w.next();
+        let ik = w.next();
+        let shift = op == CK_SHL || op == CK_SHR;
+        // A 128-bit shift amount counts by its low word.
+        let mut amount = rhs;
+        let mut high = Value { id: invalid() };
+        if shift && value_type(inout b, rhs).code == TyCode::I128 {
+            amount = ins_isplit(inout b, rhs);
+            high = inst_result(inout b, 1);
+        }
+        let divisor = w.next();
+        if divisor != NO_RAISE {
+            let size = w.next();
+            let tag = w.next();
+            let nonzero = ins_icmp_imm(inout b, cc_ne(), rhs, 0);
+            if !self.raising(inout b, inout m, inout w, nonzero, false, divisor, size, tag) {
+                return Value { id: invalid() };
+            }
+        }
+        let wide = is_wide_kind(ik);
+        let overflow = w.next();
+        let mut product = Value { id: invalid() };
+        if overflow != NO_RAISE {
+            let size = w.next();
+            let tag = w.next();
+            let flag = if shift {
+                let bits = if wide { WIDE_BITS } else { word_kind_bits(ik) };
+                shift_out_of_range(inout b, bits, amount, high)
+            } else if wide {
+                wide_checked_test(inout b, op, ik, old, rhs, inout product)
+            } else {
+                emit_overflow_test(inout b, op, ik, old, rhs)
+            };
+            if !is_invalid(flag)
+                && !self.raising(inout b, inout m, inout w, flag, true, overflow, size, tag)
+            {
+                return Value { id: invalid() };
+            }
+        }
+        if !is_invalid(product) {
+            return product;
+        }
+        let unsigned = kind_unsigned(ik) || ik == KIND_WIDE_U128;
+        if op == CK_ADD {
+            ins_iadd(inout b, old, rhs)
+        } else if op == CK_SUB {
+            ins_isub(inout b, old, rhs)
+        } else if op == CK_MUL {
+            ins_imul(inout b, old, rhs)
+        } else if op == CK_DIV {
+            if wide {
+                let wb = if unsigned { WBIN_UDIV } else { WBIN_SDIV };
+                emit_wide_surface(inout b, wb, old, rhs, ik, ik)
+            } else if unsigned {
+                ins_udiv(inout b, old, rhs)
+            } else {
+                emit_sdiv_guarded(inout b, old, rhs)
+            }
+        } else if op == CK_REM {
+            if wide {
+                let wb = if unsigned { WBIN_UREM } else { WBIN_SREM };
+                emit_wide_surface(inout b, wb, old, rhs, ik, ik)
+            } else if unsigned {
+                ins_urem(inout b, old, rhs)
+            } else {
+                ins_srem(inout b, old, rhs)
+            }
+        } else if op == CK_SHL {
+            ins_ishl(inout b, old, amount)
+        } else if unsigned {
+            ins_ushr(inout b, old, amount)
+        } else {
+            ins_sshr(inout b, old, amount)
+        }
     }
 
     // `Codegen::constant_table` (#2789): the table's words as anonymous
@@ -6269,9 +6654,19 @@ impl Body {
             // `store` coerces to the element's kind.
             let stored = body_coerce(inout b, value, kind, self.optimize);
             ins_store(inout b, PLAIN, stored, address, 0);
+        } else if write_op == AW_OP {
+            let wop = w.next();
+            let rhs = body_coerce(inout b, value, w.next(), self.optimize);
+            let old = ins_load(inout b, lane_type(lane), PLAIN, address, 0);
+            let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
+            if is_invalid(raw) {
+                return raw;
+            }
+            let stored = body_coerce(inout b, raw, kind, self.optimize);
+            ins_store(inout b, PLAIN, stored, address, 0);
         } else {
-            // A compound write: the element, `checked_arithmetic`'s overflow
-            // test when the words name a raise, then `binary`.
+            // `+=`, `-=` or `*=` of a word: the element, `checked_arithmetic`'s
+            // overflow test when the words name a raise, then `binary`.
             let ik = w.next();
             let overflow = w.next();
             let old = ins_load(inout b, ty_i64(), PLAIN, address, 0);
@@ -8786,7 +9181,7 @@ impl Body {
             }
             return self.box_free(inout b, inout m, ptr);
         }
-        if kind == INST_DROP_BOXED || kind == INST_ARM_DROP_BOXED {
+        if kind == INST_DROP_BOXED || kind == INST_ARM_DROP_BOXED || kind == INST_FREE_FIELD {
             let held = if at64(in ops.as_slice(), DROP_BOXED_SOURCE) == DROP_SOURCE_PLACE {
                 self.use_local(inout b, dest)
             } else {
@@ -8815,6 +9210,12 @@ impl Body {
             self.ensure_runtime(inout m);
             let mut pos: u64 = DROP_BOXED_TREE;
             emit_drop_tree_words(in ops.as_slice(), inout pos, inout b, inout m, handle);
+            // Left empty, so a later rebind or the function's exit finds
+            // nothing in the field.
+            if kind == INST_FREE_FIELD {
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                ins_store(inout b, PLAIN, zero, held, wrapping_i32(offset));
+            }
             return true;
         }
         // `drop_temporaries`: the temporary as the walk holds it, no read.
@@ -9103,6 +9504,27 @@ impl Body {
             self.store_local(inout b, local, value);
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, stated, self.optimize)
+        } else if kind == INST_FIELD_OP {
+            // A compound assignment of a scalar field: the field's value
+            // combined with the operand, stored back.
+            let local = w.next();
+            let wop = w.next();
+            let temp_kind = w.next();
+            let store = w.next();
+            let lane = w.next();
+            let stated = w.next();
+            let t = temp(inout b, x);
+            let rhs = body_operand(inout b, t, temp_kind, self.optimize);
+            let field = self.place(inout b, inout w, local);
+            let old = ins_load(inout b, lane_type(lane), PLAIN, field, 0);
+            let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
+            if is_invalid(raw) {
+                return false;
+            }
+            let updated = body_coerce(inout b, raw, store, self.optimize);
+            ins_store(inout b, PLAIN, updated, field, 0);
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            body_coerce(inout b, zero, stated, self.optimize)
         } else if kind == INST_WRITE_FIELD {
             // A parameter's or local's struct field assigned (#2811,
             // #2895). The optimize path stores the value's own words at the
@@ -9263,7 +9685,7 @@ impl Body {
             }
             let callee = FuncId { id: wrapping_u32(word & CALLEE_ID_MASK) };
             let dynamic = (word & DYN_CALL) != 0;
-            if dynamic && (fails || words_call || (word & SRET_CALL) != 0 || n == 0) {
+            if dynamic && (words_call || (word & SRET_CALL) != 0 || n == 0) {
                 return false;
             }
             let mut temps = checkout(inout self.free_ids);
@@ -9537,6 +9959,12 @@ impl Body {
             tag
         } else if kind == INST_CLOSURE_CALL {
             let result = self.closure_call(inout b, inout m, inout w, in ops, n, true);
+            if is_invalid(result) {
+                return false;
+            }
+            result
+        } else if kind == INST_DYN_DISPATCH {
+            let result = self.dyn_dispatch(inout b, inout m, inout w, in ops, n);
             if is_invalid(result) {
                 return false;
             }
@@ -10137,14 +10565,26 @@ impl Body {
                 let lv = temp(inout b, x);
                 let rv = temp(inout b, y);
                 let lhs = operand(inout b, lv, k0, self.optimize);
-                let rhs = if sub == SHIFT_WRAPPING && is_wide_kind(k1) {
+                // A 128-bit amount counts by its low word; a checked one
+                // is in range only when its high word is zero.
+                let mut high = Value { id: invalid() };
+                let rhs = if is_wide_kind(k1) {
                     let wide_count = use_var(inout b, rv);
-                    ins_ireduce(inout b, ty_i64(), wide_count)
+                    if sub == INTEGER_CHECKED {
+                        let low = ins_isplit(inout b, wide_count);
+                        high = inst_result(inout b, 1);
+                        low
+                    } else {
+                        ins_ireduce(inout b, ty_i64(), wide_count)
+                    }
                 } else {
                     operand(inout b, rv, k1, self.optimize)
                 };
-                if sub == INTEGER_CHECKED && !self.shift_range(inout b, inout m, inout w, ik, rhs) {
-                    return false;
+                if sub == INTEGER_CHECKED {
+                    let bits = word_kind_bits(ik);
+                    if !self.shift_range(inout b, inout m, inout w, bits, rhs, high) {
+                        return false;
+                    }
                 }
                 let count = if sub == SHIFT_WRAPPING {
                     let mask = wrapping_i64(word_kind_bits(ik) -% 1);
@@ -10290,7 +10730,7 @@ impl Body {
             let t = temp(inout b, x);
             let rhs = body_operand(inout b, t, temp_kind, self.optimize);
             let old = self.use_local(inout b, local);
-            let raw = emit_write_op(inout b, wop, old, rhs);
+            let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
             if is_invalid(raw) {
                 return false;
             }
@@ -10524,10 +10964,23 @@ impl Body {
                     }
                 }
             }
+            // A `<<` or `>>` amount of either 128-bit kind counts by its
+            // low word, after a checked one's range test.
+            let op = wide_shift_op(wb);
+            let checked = wide_shift_checked(wb);
+            let mut count = rhs;
+            let mut high = Value { id: invalid() };
+            if (op == WBIN_SHL || op == WBIN_USHR || op == WBIN_SSHR) && is_wide_kind(k1) {
+                count = ins_isplit(inout b, rhs);
+                high = inst_result(inout b, 1);
+            }
+            if checked && !self.shift_range(inout b, inout m, inout w, WIDE_BITS, count, high) {
+                return false;
+            }
             let raw = if wide_shift_by(wb) {
                 emit_wide_shift_by(inout b, wb, lhs, by)
             } else {
-                emit_wide_surface(inout b, wb, lhs, rhs, k0, k1)
+                emit_wide_surface(inout b, op, lhs, count, k0, k1)
             };
             if is_invalid(raw) {
                 return false;
@@ -11089,8 +11542,9 @@ impl Body {
             let t = temp(inout b, x);
             let rhs = body_operand(inout b, t, w.next(), self.optimize);
             let store = w.next();
+            let stated = w.next();
             let old = use_var(inout b, leaf);
-            let raw = emit_write_op(inout b, wop, old, rhs);
+            let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
             if is_invalid(raw) {
                 return false;
             }
@@ -11098,7 +11552,7 @@ impl Body {
             let word = body_coerce(inout b, updated, store, self.optimize);
             def_var(inout b, leaf, word);
             let zero = ins_iconst(inout b, ty_i64(), 0);
-            body_coerce(inout b, zero, w.next(), self.optimize)
+            body_coerce(inout b, zero, stated, self.optimize)
         } else if kind == INST_SPLIT_SET {
             // `split_write` of a scalar field: the temporary read back,
             // coerced to the word's type, the word defined.
@@ -11831,6 +12285,17 @@ impl Body {
             let to = self.storage(inout b, in m, copied);
             copy_bytes(inout b, from, to, copied);
             args.push(to.id);
+            return true;
+        }
+        if tag == ARG_ELEMENT {
+            let index = self.value(w.next());
+            let l = w.next();
+            if l >= self.locals.len() {
+                return false;
+            }
+            let base = self.place(inout b, inout w, l);
+            let offset = ins_imul_imm(inout b, index, wrapping_i64(w.next()));
+            args.push(ins_iadd(inout b, base, offset).id);
             return true;
         }
         if tag == ARG_PLACE {

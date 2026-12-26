@@ -1,0 +1,113 @@
+// @vesper/bench-image on Windows: the loader of `kernel32`. A path is UTF-8,
+// with either separator.
+
+use @vesper/ffi::{CWStr, c_str, c_wstr};
+use self::sys::bench_image::{
+    CP_UTF8,
+    DoubleEntry,
+    KernelImageHandle,
+    MB_ERR_INVALID_CHARS,
+    SingleEntry,
+    WordEntry,
+    free_library,
+    load_library_ex_w,
+    multi_byte_to_wide_char,
+    resolve_double,
+    resolve_single,
+    resolve_word,
+};
+
+const SLASH: u16 = 47;
+const BACKSLASH: u16 = 92;
+const COLON: u16 = 58;
+// A drive path starts `X:\`; a UNC path starts `\\`.
+const DRIVE_COLON_AT: u64 = 1;
+const DRIVE_ROOT_AT: u64 = 2;
+// The low UTF-16 unit of a word.
+const UNIT_MASK: u32 = 65535;
+const UNIT_BITS: u32 = 16;
+
+// `path` as UTF-16 with `\` separators, empty when it is not UTF-8. A path has
+// at most as many UTF-16 units as UTF-8 bytes.
+fn wide_path(in path: Slice[u8]) -> ChunkSeq[u16] eff [Ffi[BenchImage]] {
+    let mut words = ChunkSeq::with_capacity[u32](path.len());
+    for _ in 0..path.len() {
+        words.push(0);
+    }
+    let mut wide = ChunkSeq::with_capacity[u16](path.len());
+    if path.is_empty() {
+        return wide;
+    }
+    let answer = multi_byte_to_wide_char(
+        CP_UTF8,
+        MB_ERR_INVALID_CHARS,
+        in path,
+        inout words[0..path.len()],
+    );
+    let count = match answer {
+        Result::Ok(count) => count,
+        Result::Err(_) => 0,
+    };
+    let units = wrapping_u64(widen_i64(count));
+    for i in 0..path.len() {
+        if i < units {
+            let word = words.try_get(i >> 1).unwrap_or(0);
+            let half = if (i & 1) == 0 {
+                word
+            } else {
+                word >> UNIT_BITS
+            };
+            let unit = wrapping_u16(half & UNIT_MASK);
+            wide.push(if unit == SLASH { BACKSLASH } else { unit });
+        }
+    }
+    wide
+}
+
+fn absolute(in wide: Slice[u16]) -> bool {
+    let first = wide.try_get(0).unwrap_or(0);
+    let second = wide.try_get(DRIVE_COLON_AT).unwrap_or(0);
+    let third = wide.try_get(DRIVE_ROOT_AT).unwrap_or(0);
+    (second == COLON && third == BACKSLASH) || (first == BACKSLASH && second == BACKSLASH)
+}
+
+// Loads the library at the absolute path `path`.
+pub fn open_image(in path: Slice[u8]) -> Option[KernelImageHandle] eff [Ffi[BenchImage]] {
+    let wide = wide_path(in path);
+    if !absolute(in wide.as_slice()) {
+        return Option::None;
+    }
+    match c_wstr(in wide.as_slice()) {
+        Option::Some(file) => load_library_ex_w(in file, 0, 0),
+        Option::None => Option::None,
+    }
+}
+
+pub fn word_entry(in image: KernelImageHandle, in symbol: Slice[u8]) -> Option[WordEntry]
+    eff [Ffi[BenchImage]] {
+    match c_str(in symbol) {
+        Option::Some(symbol) => resolve_word(in image, in symbol),
+        Option::None => Option::None,
+    }
+}
+
+pub fn single_entry(in image: KernelImageHandle, in symbol: Slice[u8]) -> Option[SingleEntry]
+    eff [Ffi[BenchImage]] {
+    match c_str(in symbol) {
+        Option::Some(symbol) => resolve_single(in image, in symbol),
+        Option::None => Option::None,
+    }
+}
+
+pub fn double_entry(in image: KernelImageHandle, in symbol: Slice[u8]) -> Option[DoubleEntry]
+    eff [Ffi[BenchImage]] {
+    match c_str(in symbol) {
+        Option::Some(symbol) => resolve_double(in image, in symbol),
+        Option::None => Option::None,
+    }
+}
+
+// Unloads the library; false when the loader reports a failure.
+pub fn close_image(sink image: KernelImageHandle) -> bool eff [Ffi[BenchImage]] {
+    free_library(sink image) != 0
+}

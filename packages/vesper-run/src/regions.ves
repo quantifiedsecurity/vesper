@@ -2,6 +2,7 @@
 // under the formatter's input cap).
 
 use @vesper-std/fmt::fmt;
+use @vesper-std/sugar::guard;
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/alloc::{
     Book,
@@ -249,14 +250,14 @@ fn slot_bytes(size: u64) -> u64 {
     ((if slots == 0 { 1 } else { slots }) *% SLOT_ALIGN)
 }
 
-// The index of region `id`'s book in `books`, or NONE64 when it is not open.
-fn book_of(in machine: M, id: u64) -> u64 {
+// The index of region `id`'s book in `books`, when the region is open.
+fn book_of(in machine: M, id: u64) -> Option[u64] {
     for i in 0..machine.book_ids.len() {
         if u64_at(in machine.book_ids, i) == id {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 // Moves book `index` (and its id) to the end of `books`.
@@ -271,7 +272,7 @@ fn lift_book(inout machine.{book_ids, books, book_spare}: M, index: u64) {
             Option::None => {},
         }
     }
-    let Option::Some(target) = machine.books.pop() else {
+    guard let Option::Some(target) = machine.books.pop() else {
         return;
     };
     loop {
@@ -342,10 +343,9 @@ pub fn region_end(inout machine: M, handler: Fr) {
     if site_word(in machine, add(handler.func_index, HS_REGION)) == 0 {
         return;
     }
-    let index = book_of(in machine, handler.serial);
-    if index == NONE64 {
+    guard let Option::Some(index) = book_of(in machine, handler.serial) else {
         return;
-    }
+    };
     lift_book(inout machine, index);
     close_book(inout machine);
 }
@@ -354,7 +354,7 @@ pub fn region_end(inout machine: M, handler: Fr) {
 // it is not open yet; false after failing when the handler has no region.
 pub fn region_ensure_open(inout machine: M, found: u64) -> bool {
     let handler = stack_at(in machine, found);
-    if book_of(in machine, handler.serial) != NONE64 {
+    if book_of(in machine, handler.serial).is_some() {
         return true;
     }
     let capacity = site_word(in machine, add(handler.func_index, HS_REGION));
@@ -368,18 +368,17 @@ pub fn region_ensure_open(inout machine: M, found: u64) -> bool {
 
 // Whether region `id` is open (`Regions::is_open`).
 pub fn region_is_open(in machine: M, id: u64) -> bool {
-    book_of(in machine, id) != NONE64
+    book_of(in machine, id).is_some()
 }
 
 // `Regions::alloc(id, size, None)` for the rows of a tiled sequence: reserves
 // `slot_bytes(size)` bytes of the open region `id`. The block's box table
 // gains an entry for them, as the Rust store's does, which holds no payload.
 pub fn region_charge(inout machine: M, id: u64, size: u64) {
-    let index = book_of(in machine, id);
-    if index == NONE64 {
+    guard let Option::Some(index) = book_of(in machine, id) else {
         fail(inout machine, "region capability is no longer active");
         return;
-    }
+    };
     lift_book(inout machine, index);
     let mut book = match machine.books.pop() {
         Option::Some(found_book) => found_book,
@@ -507,26 +506,39 @@ fn region_handle(
     make(inout machine, T_DATA, ty, kid_start)
 }
 
+// What `region_index` reports for a handle without its two words.
+const MALFORMED_REGION_HANDLE: Str = "malformed region handle";
+
 // `eval::handle_index`: the index a handle of type `ty` in region `id`
-// names, or NONE64 after failing.
-fn region_index(inout machine: M, value: Val, ty: u32, id: u64) -> u64 {
+// names, or none after failing or declining.
+fn region_index(inout machine: M, value: Val, ty: u32, id: u64) -> Option[u64] {
     let aggregate = agg(in machine, value);
     if value.tag != T_DATA || aggregate.ctor != ty {
         fail(inout machine, "region operation expects a ");
         put_sym(inout machine.message, in machine.ctx.names, ty);
-        return NONE64;
+        return Option::None;
     }
-    let region_at = field_index(in machine, aggregate, machine.region_sym);
-    let index_at = field_index(in machine, aggregate, machine.index_field_sym);
-    if region_at == NONE64 || index_at == NONE64 {
-        fail(inout machine, "malformed region handle");
-        return NONE64;
-    }
+    guard let Option::Some(region_at) = field_index(
+        in machine,
+        aggregate,
+        machine.region_sym,
+    ) else {
+        fail(inout machine, MALFORMED_REGION_HANDLE);
+        return Option::None;
+    };
+    guard let Option::Some(index_at) = field_index(
+        in machine,
+        aggregate,
+        machine.index_field_sym,
+    ) else {
+        fail(inout machine, MALFORMED_REGION_HANDLE);
+        return Option::None;
+    };
     let region = kid(in machine, add(aggregate.kid_start, region_at));
     let index = kid(in machine, add(aggregate.kid_start, index_at));
     if region.tag != K_U64 || index.tag != K_U64 {
-        fail(inout machine, "malformed region handle");
-        return NONE64;
+        fail(inout machine, MALFORMED_REGION_HANDLE);
+        return Option::None;
     }
     if region.payload != id {
         // A request resolved to the innermost region of its effect where the
@@ -534,9 +546,9 @@ fn region_index(inout machine: M, value: Val, ty: u32, id: u64) -> u64 {
         // `f[a: Region](..)`, or a name a nested region shadows): the
         // evaluator does not model those, so it declines.
         decline(inout machine, "a region handle of another region", NONE32);
-        return NONE64;
+        return Option::None;
     }
-    index.payload
+    Option::Some(index.payload)
 }
 
 fn rb_at(in machine: M, index: u64) -> Rb {
@@ -582,24 +594,24 @@ fn region_boxed(inout machine: M, in book: Book, id: u64, index: u64) -> bool {
 }
 
 // `Regions::mark`: takes watermark `index` of region `id` out of its table;
-// its book serial, or NONE64 after failing.
-fn region_mark(inout machine: M, id: u64, index: u64) -> u64 {
+// its book serial, or none after failing.
+fn region_mark(inout machine: M, id: u64, index: u64) -> Option[u64] {
     let mark = rm_at(in machine, index);
     if index >= machine.rmarks.len() || mark.region != id || !mark.present {
         fail(inout machine, "region handle does not belong to this region");
-        return NONE64;
+        return Option::None;
     }
     let mut taken = mark;
     taken.present = false;
     let ok = machine.rmarks.try_set(index, taken);
-    mark.serial
+    Option::Some(mark.serial)
 }
 
 // `region_perform`: operation `code` of the region effect call at site
 // `at`, on the region block its capability names; the value returns to the
 // suspended caller.
 pub fn region_perform(inout machine: M, at: u64, code: u64, ty: u32) {
-    let found = find_target(
+    let target = find_target(
         inout machine,
         n32(site_word(in machine, add(at, EC_EFFECT))),
         site_word(in machine, add(at, EC_KEY)),
@@ -608,22 +620,24 @@ pub fn region_perform(inout machine: M, at: u64, code: u64, ty: u32) {
     if machine.declined {
         return;
     }
-    if found == NONE64 {
+    guard let Option::Some(found) = target else {
         fail(inout machine, "region capability is not active");
         return;
-    }
+    };
     let handler = stack_at(in machine, found);
     let id = handler.serial;
-    let mut index = book_of(in machine, id);
-    if index == NONE64 {
-        let capacity = site_word(in machine, add(handler.func_index, HS_REGION));
-        if capacity == 0 {
-            fail(inout machine, "region capability is no longer active");
-            return;
-        }
-        region_open(inout machine, id, capacity);
-        index = machine.books.len() -% 1;
-    }
+    let index = match book_of(in machine, id) {
+        Option::Some(open) => open,
+        Option::None => {
+            let capacity = site_word(in machine, add(handler.func_index, HS_REGION));
+            if capacity == 0 {
+                fail(inout machine, "region capability is no longer active");
+                return;
+            }
+            region_open(inout machine, id, capacity);
+            machine.books.len() -% 1
+        },
+    };
     lift_book(inout machine, index);
     let mut book = match machine.books.pop() {
         Option::Some(found_book) => found_book,
@@ -777,9 +791,11 @@ fn release_record(inout machine: M, inout book: Book, index: u64) {
 fn storage_op(inout machine: M, inout book: Book, code: u64, id: u64, arg: Val) -> Val {
     let known = machine.ctx.world.k;
     let sym = agg(in machine, arg).ctor;
-    let raw = region_index(inout machine, arg, sym, id);
+    guard let Option::Some(raw) = region_index(inout machine, arg, sym, id) else {
+        return unit();
+    };
     let table = raw & BOX_INDEX_MASK;
-    if raw == NONE64 || !region_boxed(inout machine, in book, id, table) {
+    if !region_boxed(inout machine, in book, id, table) {
         return unit();
     }
     let storage = rb_at(in machine, table);
@@ -792,7 +808,15 @@ fn storage_op(inout machine: M, inout book: Book, code: u64, id: u64, arg: Val) 
         }
         if code == RO_LOOKUP || code == RO_REMOVE {
             let key = val_at(in machine.arg_vals, 1);
-            expected = region_index(inout machine, key, known.node_id, id);
+            guard let Option::Some(named) = region_index(
+                inout machine,
+                key,
+                known.node_id,
+                id,
+            ) else {
+                return unit();
+            };
+            expected = named;
             index = expected & BOX_INDEX_MASK;
             if index < storage.base || index >= add(storage.base, storage.len) {
                 fail(inout machine, STALE_HANDLE);
@@ -1014,14 +1038,12 @@ fn region_op(inout machine: M, inout book: Book, at: u64, code: u64, id: u64, ty
         return unit();
     }
     if code == RO_REWIND || code == RO_COMMIT {
-        let index = region_index(inout machine, arg, mark_sym, id);
-        if index == NONE64 {
+        guard let Option::Some(index) = region_index(inout machine, arg, mark_sym, id) else {
             return unit();
-        }
-        let serial = region_mark(inout machine, id, index);
-        if serial == NONE64 {
+        };
+        guard let Option::Some(serial) = region_mark(inout machine, id, index) else {
             return unit();
-        }
+        };
         let done = if code == RO_REWIND {
             book_rewind(inout book, serial)
         } else {
@@ -1153,11 +1175,10 @@ pub fn reserve_region(inout machine: M, id: u64, extra: u64, exact: bool, fallib
             return false;
         },
     };
-    let index = book_of(in machine, buffer.region);
-    if index == NONE64 {
+    guard let Option::Some(index) = book_of(in machine, buffer.region) else {
         fail(inout machine, STALE_HANDLE);
         return false;
-    }
+    };
     lift_book(inout machine, index);
     let mut book = match machine.books.pop() {
         Option::Some(b) => b,
@@ -1401,8 +1422,7 @@ fn data_type(inout machine: M, value: Val, depth: u64) -> u32 {
     bound.resize(w(adt.gn), NONE32);
     for f in 0..w(variant.fc) {
         let field = machine.ctx.world.field(add(w(variant.fa), f));
-        let at = field_index(in machine, aggregate, field.name);
-        if at != NONE64 {
+        if let Option::Some(at) = field_index(in machine, aggregate, field.name) {
             let actual = value_type(
                 inout machine,
                 kid(in machine, add(aggregate.kid_start, at)),

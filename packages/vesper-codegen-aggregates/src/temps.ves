@@ -235,9 +235,11 @@ fn mentions(in values: ChunkSeq[u32], value: u32) -> bool {
     false
 }
 
-// The last instruction of block `b` that reads the view instruction `i`
-// makes, directly or through a further view; `NONE32_64` when the view may
-// be held past the block or by anything but a reader. `read` is scratch.
+// Where the view that instruction `i` of block `b` makes is read last,
+// directly or through a further view, as (block, instruction): in `b`, or in
+// the one other block that reads it, as when an inlined call splits the block.
+// (`b`, `NONE32_64`) when the view may be held past that block or by anything
+// but a reader. `read` is scratch.
 fn view_end(
     in e: Env,
     inout c: Ctx,
@@ -246,17 +248,14 @@ fn view_end(
     b: u64,
     i: u64,
     inout read: ChunkSeq[u32],
-) -> u64 {
+) -> (u64, u64) {
     let blk = p.block(add(g.b0, b));
     let view = p.inst(add(blk.i0, i)).dest;
-    read.clear();
+    let held = (b, NONE32_64);
+    let mut home = b;
     for other in 0..g.nb {
         let row = p.block(add(g.b0, other));
-        if other != b {
-            for k in 0..row.ic {
-                push_operands(in p, add(row.i0, k), inout read);
-            }
-        }
+        read.clear();
         if row.term == Term::Jump {
             for k in 0..p.op(add(row.ta, 1)) {
                 read.push(n32(p.op(add(add(row.ta, 2), k))));
@@ -267,13 +266,31 @@ fn view_end(
                 read.push(u32_at(in g.tv, add(at, k)));
             }
         }
+        if mentions(in read, view) {
+            return held;
+        }
+        if other == b {
+            continue;
+        }
+        read.clear();
+        for k in 0..row.ic {
+            push_operands(in p, add(row.i0, k), inout read);
+        }
+        if mentions(in read, view) {
+            if home != b {
+                return held;
+            }
+            home = other;
+        }
     }
-    if mentions(in read, view) {
-        return NONE32_64;
-    }
-    let mut end = i;
-    for j in add(i, 1)..blk.ic {
-        let at = add(blk.i0, j);
+    let row = p.block(add(g.b0, home));
+    let first = if home == b { add(i, 1) } else { 0 };
+    let mut end = if home == b { i } else { 0 };
+    // Where a further view is read past `home`.
+    let mut far = home;
+    let mut far_end: u64 = 0;
+    for j in first..row.ic {
+        let at = add(row.i0, j);
         read.clear();
         push_operands(in p, at, inout read);
         if !mentions(in read, view) {
@@ -282,30 +299,45 @@ fn view_end(
         let user = p.inst(at);
         let mut last = j;
         if user.op == Op::Seq && view_result(inout c.types, in c.world, user.ty) {
-            last = view_end(in e, inout c, in p, in g, b, j, inout read);
-            if last == NONE32_64 {
-                return NONE32_64;
+            let (block, inner) = view_end(in e, inout c, in p, in g, home, j, inout read);
+            if inner == NONE32_64 {
+                return held;
+            }
+            if block == home {
+                last = inner;
+            } else {
+                if far != home && far != block {
+                    return held;
+                }
+                far = block;
+                if inner > far_end {
+                    far_end = inner;
+                }
             }
         } else if user.op == Op::Seq || user.op == Op::Call || user.op == Op::Indirect {
             // A scalar or unit result cannot hold the view.
             if !scalar_result(in e, inout c, user.ty)
                 && default_type(inout c.types, user.ty) != c.types.unit
             {
-                return NONE32_64;
+                return held;
             }
         } else if user.op != Op::Bind || p.op(inc(user.a)) != Pat::Wild {
-            return NONE32_64;
+            return held;
         }
         if last > end {
             end = last;
         }
     }
-    end
+    if far != home {
+        (far, far_end)
+    } else {
+        (home, end)
+    }
 }
 
-// Pushes what `Seq` instruction `i` of block `b` borrows and returns the
-// instruction of the block the borrow lasts through: its own for a scalar
-// result, and the view's last reader for a view result.
+// Pushes what `Seq` instruction `i` of block `b` borrows and returns where
+// the borrow lasts through, as (block, instruction): the instruction itself
+// for a scalar result, and the view's last reader for a view result.
 pub fn seq_borrows(
     in e: Env,
     inout c: Ctx,
@@ -314,20 +346,23 @@ pub fn seq_borrows(
     b: u64,
     i: u64,
     inout borrows: ChunkSeq[u32],
-) -> u64 {
+) -> (u64, u64) {
     let blk = p.block(add(g.b0, b));
     let inst = p.inst(add(blk.i0, i));
+    let mut home = b;
     let mut until = i;
     if !scalar_result(in e, inout c, inst.ty) {
         if !view_result(inout c.types, in c.world, inst.ty) {
-            return i;
+            return (b, i);
         }
         let mut read = take_vector[u32](inout c.types.work.ids);
-        until = view_end(in e, inout c, in p, in g, b, i, inout read);
+        let (block, last) = view_end(in e, inout c, in p, in g, b, i, inout read);
         return_vector(inout c.types.work.ids, sink read);
-        if until == NONE32_64 {
-            return i;
+        if last == NONE32_64 {
+            return (b, i);
         }
+        home = block;
+        until = last;
     }
     let at = inc(inst.a);
     for j in 0..arg_count(in p, at) {
@@ -335,5 +370,5 @@ pub fn seq_borrows(
             borrows.push(n32(p.op(arg_word(at, j, 1))));
         }
     }
-    until
+    (home, until)
 }

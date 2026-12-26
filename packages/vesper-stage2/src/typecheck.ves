@@ -46,6 +46,7 @@ use @vesper/check-data::types::{
     TyPass,
     Types,
     Vars,
+    default_integer,
     default_type,
     has_option_args,
     is_packed_args,
@@ -79,6 +80,7 @@ use @vesper/check-data::world::{
     World,
     bounds_new,
     constructor,
+    default_literals_to_result,
     field_step,
     known_new,
     mode_of,
@@ -326,6 +328,7 @@ copy struct Binding {
 }
 
 const EXTEND_SEQUENCE: Str = "extend";
+const ELEMENT_STEP_METHOD: Str = "next";
 const EXTEND_FROM_SLICE: Str = "extend_from_slice";
 
 fn sequence_binding(in tc: Tc, expr: Ex) -> u64 {
@@ -1980,8 +1983,7 @@ fn type_region_closure_with_buffers(
     // An explicit return diverges inside the child, but supplies the
     // value received by its caller. Keep that type across inference.
     if body == tc.never_ty && tc.types.kind(goal) == TyKind::Infer {
-        let tail = final_return(in a, a.ex(e.c));
-        if tail != NONE64 {
+        if let Option::Some(tail) = final_return(in a, a.ex(e.c)) {
             let value = a.ex(a.ex(tail).a);
             let supplied = span_ty(in tc, value.s0, value.s1);
             if supplied != NONE32 {
@@ -4516,6 +4518,81 @@ fn record_unpack(inout tc.{names, spans, types, world.k.option}: Tc, pm: Pm, at:
     }
 }
 
+// An integer literal argument would bind its open type parameter to the
+// default `i64` before a later closure's annotations are read. A parameter
+// those annotations give an integer type takes it first.
+fn bind_literal_parameters(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    e: Ex,
+    p_off: u64,
+    in gnames: ChunkSeq[u32],
+    inout vars: Vars,
+) {
+    for ai in 0..e.n {
+        let pi = ai +% p_off;
+        if pi >= f.param_count || !is_int_lit_expr(in tc, in a, call_arg_expr(in a, e, ai)) {
+            continue;
+        }
+        let formal = a.param(f.param_start +% pi).ty;
+        if tc.types.kind(formal) != TyKind::Named || tc.types.arity(formal) != 0 {
+            continue;
+        }
+        let name = tc.types.name(formal);
+        if vars.get(name) != NONE32 {
+            continue;
+        }
+        let mut only = ChunkSeq::new[u32]();
+        for gi in 0..gnames.len() {
+            if u32_at(in gnames, gi) == name {
+                only.push(name);
+            }
+        }
+        if !only.is_empty() {
+            infer_closure_annotations(inout tc, in a, f, e, p_off, in only, inout vars);
+        }
+    }
+}
+
+// Binds the type parameter `only` names from the integer types written on the
+// closure arguments of the call `e`.
+fn infer_closure_annotations(
+    inout tc: Tc,
+    in a: Ast,
+    f: FnR,
+    e: Ex,
+    p_off: u64,
+    in only: ChunkSeq[u32],
+    inout vars: Vars,
+) {
+    for ai in 0..e.n {
+        let pi = ai +% p_off;
+        let closure = a.ex(call_arg_expr(in a, e, ai));
+        if pi >= f.param_count || closure.kind != X_CLOSURE {
+            continue;
+        }
+        let formal = a.param(f.param_start +% pi).ty;
+        if tc.types.kind(formal) != TyKind::Fn {
+            continue;
+        }
+        let signature = tc.types.node(formal);
+        for i in 0..closure.n {
+            if i < tc.types.arity(formal) {
+                let written = region_annotation(inout tc, a.param(closure.b +% i).ty);
+                if is_int_ty(in tc, written) {
+                    let expected = tc.types.arg(formal, i);
+                    infer(inout tc.types, tc.world.k, expected, written, in only, inout vars);
+                }
+            }
+        }
+        let result = region_annotation(inout tc, n32(a.x(closure.x)));
+        if is_int_ty(in tc, result) {
+            infer(inout tc.types, tc.world.k, signature.r, result, in only, inout vars);
+        }
+    }
+}
+
 fn check_fn_call_with_buffers(
     inout tc: Tc,
     in a: Ast,
@@ -4663,6 +4740,9 @@ fn check_fn_call_with_buffers(
             Option::None => {},
         }
         p_off = 1;
+    }
+    if infer_remaining {
+        bind_literal_parameters(inout tc, in a, f, e, p_off, in gnames, inout vars);
     }
     for ai in 0..e.n {
         let av = call_arg_expr(in a, e, ai);
@@ -6598,6 +6678,10 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             // A negative i64 has a sign-extended high word and bit 63 set
             // in its low word. Other nonzero high words require i128.
             tc.types.named0(tc.world.k.i128_)
+        } else if e.a == Lit::Int && e.c == 0 {
+            // `i64`, unless the function's result names the default.
+            let name = default_integer(in tc.types, false, e.b, 0);
+            tc.types.named0(name)
         } else {
             tc.i64_ty
         }
@@ -8601,6 +8685,17 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                             {
                                 // A sequence or slice element (`SeqOp::Get`).
                                 sequence_payload(in tc, bt)
+                            } else if is_op(in tc, mname, in ELEMENT_STEP_METHOD)
+                                && (chunk
+                                    || tname == tc.world.k.slice
+                                    || tc.types.kind(bt) == TyKind::Tuple)
+                                && tc.types.arity(bt) > 0
+                            {
+                                // The step of a `for p in inout s` loop over
+                                // elements (place-ir-lower `lower_element_loop`).
+                                let a0 = sequence_payload(in tc, bt);
+                                let opt_nm = tc.names.intern(in "Option".as_bytes());
+                                named1(inout tc, opt_nm, a0)
                             } else if (is_op(in tc, mname, in "try_get")
                                 || is_op(in tc, mname, in "try_get_mut")
                                 || is_op(in tc, mname, in "get")
@@ -9125,9 +9220,107 @@ fn undo_trait_calls(
     tc.trait_calls.cos.truncate(cos);
 }
 
-// Checks `f`, then, when it has open bindings and an integer use of the
-// wrong kind (where Rust's checker fails), types those bindings from their
-// uses and checks it again (`function_with_literal_typing`).
+// The faults a run of a function body records, as they stood before it.
+struct Faults {
+    sugar_violation: u64,
+    region_fault: Option[RegionFault],
+    range_fault: Option[RangeFault],
+    sequence_view_fault: Option[SequenceViewFault],
+    constant_type_fault: Option[ConstantTypeFault],
+    update_fault: Option[UpdateFault],
+    guard_fault: Option[GuardFault],
+    unary_fault: Option[UnaryFault],
+    binding_fault: Option[(Ex, bool)],
+    or_pattern_fault: Option[OrPatternFault],
+    passing_mode_fault: Option[(Ex, u8, u32)],
+    callable_fault: Option[Ex],
+    text_fault: Option[(Ex, u32, TextFault)],
+    unresolved_call_fault: Option[(Ex, u32)],
+    projection_fault: Option[ProjectionFault],
+}
+
+fn faults_of(in tc: Tc) -> Faults {
+    Faults {
+        sugar_violation: tc.sugar_violation,
+        region_fault: tc.region_fault,
+        range_fault: tc.range_fault,
+        sequence_view_fault: tc.sequence_view_fault,
+        constant_type_fault: tc.constant_type_fault,
+        update_fault: tc.update_fault,
+        guard_fault: tc.guard_fault,
+        unary_fault: tc.unary_fault,
+        binding_fault: tc.binding_fault,
+        or_pattern_fault: tc.or_pattern_fault,
+        passing_mode_fault: tc.passing_mode_fault,
+        callable_fault: tc.callable_fault,
+        text_fault: tc.text_fault,
+        unresolved_call_fault: tc.unresolved_call_fault,
+        projection_fault: tc.projection_fault,
+    }
+}
+
+// Where a rerun of a function starts: the run so far forgotten, its faults
+// as before it and no mismatch seen.
+fn restart_fn_run(
+    inout tc.{
+        binding_fault,
+        callable_fault,
+        calls,
+        constant_type_fault,
+        guard_fault,
+        lit_mismatch,
+        lit_open,
+        lit_uses,
+        or_pattern_fault,
+        pairs,
+        passing_mode_fault,
+        projection_fault,
+        range_fault,
+        region_fault,
+        sequence_view_fault,
+        spans,
+        sugar_violation,
+        text_fault,
+        trait_calls.calls,
+        trait_calls.cos,
+        trait_calls.gcalls,
+        trait_calls.pairs,
+        unary_fault,
+        unresolved_call_fault,
+        update_fault
+    }: Tc,
+    in saved: Faults,
+    n_spans: u64,
+    n_calls: u64,
+    n_pairs: u64,
+    n_tcalls: (u64, u64, u64, u64),
+) {
+    undo_fn_run(inout tc, n_spans, n_calls, n_pairs);
+    undo_trait_calls(inout tc, n_tcalls);
+    tc.sugar_violation = saved.sugar_violation;
+    tc.region_fault = saved.region_fault;
+    tc.range_fault = saved.range_fault;
+    tc.sequence_view_fault = saved.sequence_view_fault;
+    tc.constant_type_fault = saved.constant_type_fault;
+    tc.update_fault = saved.update_fault;
+    tc.guard_fault = saved.guard_fault;
+    tc.unary_fault = saved.unary_fault;
+    tc.binding_fault = saved.binding_fault;
+    tc.or_pattern_fault = saved.or_pattern_fault;
+    tc.passing_mode_fault = saved.passing_mode_fault;
+    tc.callable_fault = saved.callable_fault;
+    tc.text_fault = saved.text_fault;
+    tc.unresolved_call_fault = saved.unresolved_call_fault;
+    tc.projection_fault = saved.projection_fault;
+    tc.lit_mismatch = false;
+}
+
+// Checks `f`, then, when an integer use has the wrong kind (where the
+// checker fails), types its open bindings from their uses and checks it
+// again (`function_with_literal_typing`). If a use still has the wrong
+// kind, it is checked once more with the integer kind its result names as
+// the default of the literals nothing constrains; that typing stands only
+// if no use has the wrong kind.
 fn check_fn_with_literal_typing(
     inout tc: Tc,
     in a: Ast,
@@ -9141,21 +9334,7 @@ fn check_fn_with_literal_typing(
     tc.lit_hints.clear();
     tc.lit_probe = false;
     tc.lit_mismatch = false;
-    let violation = tc.sugar_violation;
-    let region_fault = tc.region_fault;
-    let range_fault = tc.range_fault;
-    let sequence_view_fault = tc.sequence_view_fault;
-    let constant_type_fault = tc.constant_type_fault;
-    let update_fault = tc.update_fault;
-    let guard_fault = tc.guard_fault;
-    let unary_fault = tc.unary_fault;
-    let binding_fault = tc.binding_fault;
-    let or_pattern_fault = tc.or_pattern_fault;
-    let passing_mode_fault = tc.passing_mode_fault;
-    let callable_fault = tc.callable_fault;
-    let text_fault = tc.text_fault;
-    let unresolved_call_fault = tc.unresolved_call_fault;
-    let projection_fault = tc.projection_fault;
+    let mut saved = faults_of(in tc);
     // The trait calls the run records, dropped with its spans on a rerun.
     let n_tcalls = (
         tc.trait_calls.calls.len(),
@@ -9164,58 +9343,42 @@ fn check_fn_with_literal_typing(
         tc.trait_calls.cos.len(),
     );
     check_fn_body(inout tc, in a, f);
-    if tc.lit_open.is_empty() || !tc.lit_mismatch {
+    if !tc.lit_mismatch {
         return;
     }
-    let mut settled_fault = constant_type_fault;
-    for _round in 0..LITERAL_PROBE_ROUNDS {
-        undo_fn_run(inout tc, n_spans, n_calls, n_pairs);
-        undo_trait_calls(inout tc, n_tcalls);
-        tc.lit_probe = true;
-        tc.sugar_violation = violation;
-        tc.region_fault = region_fault;
-        tc.range_fault = range_fault;
-        tc.sequence_view_fault = sequence_view_fault;
-        tc.constant_type_fault = constant_type_fault;
-        tc.update_fault = update_fault;
-        tc.guard_fault = guard_fault;
-        tc.unary_fault = unary_fault;
-        tc.binding_fault = binding_fault;
-        tc.or_pattern_fault = or_pattern_fault;
-        tc.passing_mode_fault = passing_mode_fault;
-        tc.callable_fault = callable_fault;
-        tc.text_fault = text_fault;
-        tc.unresolved_call_fault = unresolved_call_fault;
-        tc.projection_fault = projection_fault;
-        check_fn_body(inout tc, in a, f);
-        let before = tc.constant_type_fault;
-        if !settle_lit_hints(inout tc, in a) {
-            // Ignore provisional conflicts until the hints reach a fixed point.
-            if before.is_none() {
-                settled_fault = tc.constant_type_fault;
+    if !tc.lit_open.is_empty() {
+        let mut settled_fault = saved.constant_type_fault;
+        for _round in 0..LITERAL_PROBE_ROUNDS {
+            restart_fn_run(inout tc, in saved, n_spans, n_calls, n_pairs, n_tcalls);
+            tc.lit_probe = true;
+            check_fn_body(inout tc, in a, f);
+            let before = tc.constant_type_fault;
+            if !settle_lit_hints(inout tc, in a) {
+                // Ignore provisional conflicts until the hints reach a fixed
+                // point.
+                if before.is_none() {
+                    settled_fault = tc.constant_type_fault;
+                }
+                break;
             }
-            break;
         }
+        tc.lit_probe = false;
+        saved.constant_type_fault = settled_fault;
+        restart_fn_run(inout tc, in saved, n_spans, n_calls, n_pairs, n_tcalls);
+        check_fn_body(inout tc, in a, f);
     }
-    tc.lit_probe = false;
-    undo_fn_run(inout tc, n_spans, n_calls, n_pairs);
-    undo_trait_calls(inout tc, n_tcalls);
-    tc.sugar_violation = violation;
-    tc.region_fault = region_fault;
-    tc.range_fault = range_fault;
-    tc.sequence_view_fault = sequence_view_fault;
-    tc.constant_type_fault = settled_fault;
-    tc.update_fault = update_fault;
-    tc.guard_fault = guard_fault;
-    tc.unary_fault = unary_fault;
-    tc.binding_fault = binding_fault;
-    tc.or_pattern_fault = or_pattern_fault;
-    tc.passing_mode_fault = passing_mode_fault;
-    tc.callable_fault = callable_fault;
-    tc.text_fault = text_fault;
-    tc.unresolved_call_fault = unresolved_call_fault;
-    tc.projection_fault = projection_fault;
-    check_fn_body(inout tc, in a, f);
+    let known = tc.world.k;
+    let result = tc.ret_ty;
+    if tc.lit_mismatch && default_literals_to_result(inout tc.types, known, result) {
+        restart_fn_run(inout tc, in saved, n_spans, n_calls, n_pairs, n_tcalls);
+        check_fn_body(inout tc, in a, f);
+        if tc.lit_mismatch {
+            tc.types.clear_literal_default();
+            restart_fn_run(inout tc, in saved, n_spans, n_calls, n_pairs, n_tcalls);
+            check_fn_body(inout tc, in a, f);
+        }
+        tc.types.clear_literal_default();
+    }
     tc.lit_hints.clear();
 }
 
@@ -9341,7 +9504,7 @@ fn copy_checked_rows(
         env: tc_env,
         marks: tc_marks,
         spans: tc_spans_in,
-        span_floor: 0,
+        span_floor: _,
         recent_spans: tc_recent,
         infer_ty: tc_infer,
         ret_ty: tc_ret,

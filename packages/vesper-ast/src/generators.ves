@@ -235,6 +235,10 @@ const RESULT_SUCCESS_BARE: Str = "Ok";
 const RESULT_FAILURE: Str = "Result::Err";
 const RESULT_FAILURE_BARE: Str = "Err";
 const PAYLOAD_FIELD: Str = "0";
+// The built-in box type, whose pattern `Box(v)` binds the boxed value.
+const BOX_TYPE: Str = "Box";
+// The type of an expression that does not complete.
+const NEVER_TYPE: Str = "Never";
 const GENERATOR_UNSUPPORTED_CODE: u8 = 2;
 const GENERATOR_INFER_CODE: u8 = 200;
 const GENERATOR_MAX_DEFAULT_I64: u64 = 9223372036854775807;
@@ -1264,7 +1268,7 @@ fn generator_view_type(in ast: Ast, id: u32) -> bool {
         {
             return true;
         }
-        if ast.names.symbol_eq(symbol, in "Box") && list_len(in ast, ty.b) == 1 {
+        if ast.names.symbol_eq(symbol, in BOX_TYPE) && list_len(in ast, ty.b) == 1 {
             let inner = type_at(in ast, list_at(in ast, ty.b, 0));
             if inner.kind == TYPE_NAMED
                 && ast.names.symbol_eq(symbol_from_id(inner.a), in DYN_TYPE_NAME)
@@ -1841,6 +1845,22 @@ fn register_pattern_locals(
     }
     if pat.kind == PAT_CONSTRUCTOR
         && kind.kind == TYPE_NAMED
+        && generator_name_is(in l, kind.a, BOX_TYPE)
+        && list_len(in l.ast, pat.b) == NAMED_PATTERN_FIELD_WORDS
+        && generator_name_is(in l, list_at(in l.ast, pat.b, 0), PAYLOAD_FIELD)
+    {
+        let payload = generator_payload_type(in l, kind, pat.a);
+        return payload != none()
+            && register_pattern_locals(
+                inout l,
+                generics,
+                list_at(in l.ast, pat.b, 1),
+                payload,
+                inout locals,
+            );
+    }
+    if pat.kind == PAT_CONSTRUCTOR
+        && kind.kind == TYPE_NAMED
         && pat.a == kind.a
         && kind.b == 0
         && list_len(in l.ast, pat.b) % NAMED_PATTERN_FIELD_WORDS == 0
@@ -2131,6 +2151,29 @@ fn plan_generator_block(
             Option::Some(step) => step.restore,
             Option::None => return,
         };
+        // A jump that ends a block, and a `let` of type `Never` (the other
+        // path of a `let ... else`), leave nothing after them to run or bind:
+        // the value is planned as the block's own.
+        let jumps = block.b == none()
+            && inc(i) == list_len(in l.ast, block.a)
+            && node.kind == STMT_EXPR
+            && generator_is_jump(in ex(in l, node.value));
+        let never = node.kind == STMT_LET
+            && generator_is_never(in l, node.ty)
+            && generator_contains_control(in l, in flow, ex(in l, node.value));
+        if jumps || never {
+            plan_generator_value(
+                inout l,
+                inout flow,
+                pc,
+                node.value,
+                target,
+                loop_,
+                yield_symbol,
+                destination,
+            );
+            return;
+        }
         if node.kind == STMT_LET {
             let pattern = pat_at(in l.ast, node.pat);
             let ty = generator_local_type(
@@ -2169,6 +2212,39 @@ fn plan_generator_block(
                 let next = open_generator_step(inout flow, after);
                 if let Option::Some(step) = flow.steps.try_get_mut(pc) {
                     step.statements.push(stmt);
+                    step.save = after;
+                    step.action = GeneratorAction::JumpGenerator(next);
+                }
+                pc = next;
+                continue;
+            }
+            if pattern_ty != none()
+                && (pattern.kind == PAT_CONSTRUCTOR || pattern.kind == PAT_TUPLE)
+            {
+                // A value that suspends or jumps is held in a slot of its own
+                // and destructured once it is complete.
+                let (finish, held) = plan_generator_operand(
+                    inout l,
+                    inout flow,
+                    pc,
+                    live,
+                    node.value,
+                    pattern_ty,
+                    loop_,
+                    yield_symbol,
+                );
+                let mut after = match flow.steps.try_get(finish) {
+                    Option::Some(step) => step.restore,
+                    Option::None => return,
+                };
+                plan_generator_pattern(inout l, inout flow, node.pat, pattern_ty, inout after);
+                if !flow.supported {
+                    return;
+                }
+                let next = open_generator_step(inout flow, after);
+                let destructure = let_stmt(inout l, node.pat, node.ty, held, node.mutable);
+                if let Option::Some(step) = flow.steps.try_get_mut(finish) {
+                    step.statements.push(destructure);
                     step.save = after;
                     step.action = GeneratorAction::JumpGenerator(next);
                 }
@@ -2269,6 +2345,18 @@ fn plan_generator_block(
             step.action = GeneratorAction::JumpGenerator(target);
         }
     }
+}
+
+fn generator_is_never(in l: L, ty: u32) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let kind = type_at(in l.ast, ty);
+    kind.kind == TYPE_NAMED && generator_name_is(in l, kind.a, NEVER_TYPE)
+}
+
+fn generator_is_jump(in node: ExprNode) -> bool {
+    node.kind == EX_BREAK || node.kind == EX_CONTINUE || node.kind == EX_RETURN
 }
 
 fn plan_generator_bind(inout flow: GeneratorFlow, pc: u64, statement: u32, slot: u64, target: u64) {
@@ -2381,7 +2469,7 @@ fn generator_binary_operand_type(
     none()
 }
 
-fn generator_direct_callee(in l: L, call: ExprNode) -> Option[FnNode] {
+pub fn generator_direct_callee(in l: L, call: ExprNode) -> Option[FnNode] {
     if call.b == 0 {
         if let Option::Some(f) = generator_declared_callee(in l, call) {
             if f.generics == 0 {
@@ -4289,6 +4377,65 @@ pub fn generator_payload_type(in l: L, ty: TypeNode, variant: u32) -> u32 {
             return list_at(in l.ast, ty.b, 1);
         }
     }
+    if len == 1
+        && generator_name_is(in l, ty.a, BOX_TYPE)
+        && generator_name_is(in l, variant, BOX_TYPE)
+    {
+        return list_at(in l.ast, ty.b, 0);
+    }
+    if len == 0 {
+        return generator_enum_payload_type(in l, ty.a, variant);
+    }
+    none()
+}
+
+// The type of the single field that the variant written `variant` of the
+// nongeneric enum `name` carries, or none.
+fn generator_enum_payload_type(in l: L, name: u32, variant: u32) -> u32 {
+    let mut written = String::new();
+    let mut owner = String::new();
+    if !l.ast.names.resolve_into(symbol_from_id(variant), inout written)
+        || !l.ast.names.resolve_into(symbol_from_id(name), inout owner)
+    {
+        return none();
+    }
+    for i in 0..l.ast.adts.len() {
+        let Option::Some(decl) = l.ast.adts.get(idx_from_raw[AdtNode](n32(i))) else {
+            continue;
+        };
+        if decl.name != name {
+            continue;
+        }
+        if !decl.is_enum || list_len(in l.ast, decl.generics) != 0 {
+            return none();
+        }
+        for j in 0..list_len(in l.ast, decl.variants) {
+            let Option::Some(candidate) = l.ast.variants
+                .get(idx_from_raw[VariantNode](list_at(in l.ast, decl.variants, j))) else {
+                continue;
+            };
+            let mut spelled = String::new();
+            spelled.push_str(in owner.as_str());
+            spelled.push_str(in EFFECT_OPERATION_SEPARATOR);
+            let mut bare = String::new();
+            if !l.ast.names.resolve_into(symbol_from_id(candidate.name), inout bare) {
+                continue;
+            }
+            spelled.push_str(in bare.as_str());
+            if written.as_str() != spelled.as_str() && written.as_str() != bare.as_str() {
+                continue;
+            }
+            if list_len(in l.ast, candidate.fields) != 1 {
+                return none();
+            }
+            return match l.ast.fields
+                .get(idx_from_raw[FieldNode](list_at(in l.ast, candidate.fields, 0)))
+            {
+                Option::Some(member) => member.ty,
+                Option::None => none(),
+            };
+        }
+    }
     none()
 }
 
@@ -4329,7 +4476,7 @@ fn generator_binding_type(in l: L, pat: u32) -> u32 {
     }
 }
 
-fn generator_expr_type(in l: L, id: u32) -> u32 {
+pub fn generator_expr_type(in l: L, id: u32) -> u32 {
     match l.generator_expr_types.try_get(w(id)) {
         Option::Some(ty) => ty,
         Option::None => none(),
@@ -7306,7 +7453,7 @@ fn ready_shells(in ast: Ast, in shells: ChunkSeq[GeneratorShell]) -> ChunkSeq[bo
     for i in 0..shells.len() {
         let free = match shells.try_get(i) {
             Option::Some(shell) =>
-                shell.mode != PUSH_AST_MODE && !calls_shell(in ast, shell, in shells),
+                shell.mode != PUSH_AST_MODE && !calls_shell(in ast, shell, in shells.as_slice()),
             Option::None => false,
         };
         any = any || free;
@@ -7326,7 +7473,7 @@ fn shell_name(in ast: Ast, id: u32) -> u32 {
     }
 }
 
-fn calls_shell(in ast: Ast, shell: GeneratorShell, in shells: ChunkSeq[GeneratorShell]) -> bool {
+fn calls_shell(in ast: Ast, shell: GeneratorShell, in shells: Slice[GeneratorShell]) -> bool {
     for id in shell.first..shell.end {
         let x = expr_at(in ast, n32(id));
         if x.kind != EX_CALL {

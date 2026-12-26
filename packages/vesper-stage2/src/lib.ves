@@ -111,6 +111,7 @@ use @vesper/place-ir-lower::ast::{
     call_arg_receiver_word,
 };
 use @vesper/place-ir-lower::effect_args::{record_effect_arguments, record_native_effect_arguments};
+use @vesper/place-ir-lower::handler_copies::copy_handled_recursion;
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
 use @vesper/place-ir-lower::specialize::specialize_closures;
 use @vesper/place-ir::codes::{Op, Pat, PoolKind};
@@ -2423,6 +2424,11 @@ fn lower_checked_library(
     // The comparison shapes lower every function as written.
     if !rust_shape {
         specialize_closures(inout low);
+        // Only the native emitter refuses a recursive function that performs a
+        // handled effect.
+        if scalar_handlers {
+            copy_handled_recursion(inout low);
+        }
     }
     // The places each handler, and each closure written for a `sink` function
     // parameter, moves out of its function.
@@ -3988,11 +3994,16 @@ fn compile_package(
         write_err_header(in out_wasm, in "wit_component", in stage_log.as_slice());
         return (6, 0);
     }
-    let exported = match String::from_utf8(in functions.as_slice()) {
+    let names = match String::from_utf8(in functions.as_slice()) {
         Option::Some(names) => names,
         Option::None => String::new(),
     };
-    let entry_name = if world { exported.as_str() } else { entry_name };
+    let mut exported = String::new();
+    if world {
+        exported.push_str(in names.as_str());
+    } else {
+        exported.push_str(in entry_name);
+    }
     let mut entry_sym: u32 = 0;
     let mut call_rows = ChunkSeq::new[CallRow]();
     let mut call_pairs = ChunkSeq::new[Pair]();
@@ -4000,7 +4011,7 @@ fn compile_package(
     let mut low = match stage2_lower_entry_impl(
         in root_dir,
         in out_wasm,
-        in entry_name,
+        in exported.as_str(),
         want_syms,
         inout stage_log,
         inout entry_sym,
@@ -4015,7 +4026,7 @@ fn compile_package(
     let mut facts = empty_facts(entry_sym, heap_pages, 65536, 50000000);
     if library || world {
         facts.export_interface = interface;
-        facts.exports = entry_symbols(inout low.ctx.names, in entry_name);
+        facts.exports = entry_symbols(inout low.ctx.names, in exported.as_str());
         match facts.exports.try_get(0) {
             Option::Some(first) => facts.entry = first,
             Option::None => {},

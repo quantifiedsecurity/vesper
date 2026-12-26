@@ -1,0 +1,278 @@
+// The evaluator's sites for `TiledSeq` operations, read from the pool label
+// Place IR gives an `Op::Tiled` instruction (@vesper/place-ir-lower
+// `resolve_tiled`). A site's words are its instruction, `SITE_TILED`, then
+// what @vesper/run's tiled module reads: the operation, the struct, the
+// column (name + 1), the tile width, the bytes one row charges its region,
+// the region label (name + 1), and for `load_tile_vec` the lane type and
+// whether the column holds `bool`s.
+use @vesper/check-data::util::{add, inc, w};
+use @vesper/check-data::world::{Adt, FIELD_HOT};
+use @vesper/check-layout::{layout_of, layouts_new};
+use @vesper/check-regions-seqs::tiled::hot_elem_bytes;
+use @vesper/place-ir::InstRow;
+use @vesper/place-ir-lower::lower::L;
+use @vesper/run::machine::SITE_TILED;
+use @vesper/run::tiled::{
+    TL_COL_GET,
+    TL_COL_SET,
+    TL_GET,
+    TL_LEN,
+    TL_LOAD_TILE_VEC,
+    TL_NEW,
+    TL_PUSH,
+    TL_SET,
+    TL_TILE_COUNT,
+    TL_WITH_CAPACITY,
+    TL_WITH_REGION,
+};
+use @vesper/run::vector::{VE_F64, VE_I64, VE_U32, VE_U64, VE_U8};
+
+const NONE32: u32 = 4294967295;
+// Each hot column of a tile starts on a cache line.
+const COLUMN_ALIGN_BYTES: u64 = 64;
+// A `cold` field takes whole words of the side slab.
+const COLD_WORD_BYTES: u64 = 8;
+// The least a row charges its region.
+const MIN_ROW_CHARGE_BYTES: u64 = 8;
+const DECIMAL_BASE: u64 = 10;
+const QUOTE_BYTE: u8 = 34;
+const SPACE_BYTE: u8 = 32;
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+
+// The operation names that start a label, and the keys of its values.
+const NEW_OP: Str = "New";
+const WITH_CAPACITY_OP: Str = "WithCapacity";
+const WITH_REGION_OP: Str = "WithRegion";
+const LEN_OP: Str = "Len";
+const TILE_COUNT_OP: Str = "TileCount";
+const PUSH_OP: Str = "Push";
+const GET_OP: Str = "Get";
+const SET_OP: Str = "Set";
+const COL_GET_OP: Str = "ColGet";
+const COL_SET_OP: Str = "ColSet";
+const LOAD_TILE_VEC_OP: Str = "LoadTileVec";
+const ADT_KEY: Str = "adt: \"";
+const FIELD_KEY: Str = "field: \"";
+const REGION_KEY: Str = "region_label: \"";
+const WIDTH_KEY: Str = "tile_width: ";
+
+fn starts_at(in text: Slice[u8], at: u64, in part: Slice[u8]) -> bool {
+    if add(at, part.len()) > text.len() {
+        return false;
+    }
+    for i in 0..part.len() {
+        if text.try_get(add(at, i)) != part.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The offset past the first `key` in `text`, or past the end.
+fn after(in text: Slice[u8], in key: Slice[u8]) -> u64 {
+    for at in 0..text.len() {
+        if starts_at(in text, at, in key) {
+            return add(at, key.len());
+        }
+    }
+    inc(text.len())
+}
+
+// Whether the label is the operation `op`: the name, alone or followed by
+// its values.
+fn is_op(in text: Slice[u8], in op: Str) -> bool {
+    let name = op.as_bytes();
+    starts_at(in text, 0, in name)
+        && (text.len() == name.len() || text.try_get(name.len()) == Option::Some(SPACE_BYTE))
+}
+
+fn operation(in text: Slice[u8]) -> u64 {
+    if is_op(in text, in NEW_OP) {
+        TL_NEW
+    } else if is_op(in text, in WITH_CAPACITY_OP) {
+        TL_WITH_CAPACITY
+    } else if is_op(in text, in WITH_REGION_OP) {
+        TL_WITH_REGION
+    } else if is_op(in text, in LEN_OP) {
+        TL_LEN
+    } else if is_op(in text, in TILE_COUNT_OP) {
+        TL_TILE_COUNT
+    } else if is_op(in text, in PUSH_OP) {
+        TL_PUSH
+    } else if is_op(in text, in GET_OP) {
+        TL_GET
+    } else if is_op(in text, in SET_OP) {
+        TL_SET
+    } else if is_op(in text, in COL_GET_OP) {
+        TL_COL_GET
+    } else if is_op(in text, in COL_SET_OP) {
+        TL_COL_SET
+    } else if is_op(in text, in LOAD_TILE_VEC_OP) {
+        TL_LOAD_TILE_VEC
+    } else {
+        0
+    }
+}
+
+// The symbol of the quoted name after `key`, or NONE32.
+fn quoted_name(in l: L, in text: Slice[u8], in key: Str) -> u32 {
+    let start = after(in text, in key.as_bytes());
+    let mut name = ChunkSeq::new[u8]();
+    for at in start..text.len() {
+        let byte = text.try_get(at).unwrap_or(QUOTE_BYTE);
+        if byte == QUOTE_BYTE {
+            return l.ctx.names.lookup(in name.as_slice());
+        }
+        name.push(byte);
+    }
+    NONE32
+}
+
+// The decimal number after `key`, or 0.
+fn number_after(in text: Slice[u8], in key: Str) -> u64 {
+    let start = after(in text, in key.as_bytes());
+    let mut value: u64 = 0;
+    for at in start..text.len() {
+        let byte = text.try_get(at).unwrap_or(SPACE_BYTE);
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            break;
+        }
+        value = value *% DECIMAL_BASE +% widen_u64(byte -% DIGIT_ZERO);
+    }
+    value
+}
+
+// The bytes one row of `adt` charges its region: its share of a tile's hot
+// columns, plus its cold words. 0 when a field has no layout.
+fn row_charge(inout l.{ctx.names, ctx.types, ctx.world}: L, adt: Adt, width: u64) -> u64 {
+    let variant = l.ctx.world.variant(w(adt.va));
+    let mut stride: u64 = 0;
+    let mut cold_words: u64 = 0;
+    let mut layouts = layouts_new();
+    for i in 0..w(variant.fc) {
+        let field = l.ctx.world.field(add(w(variant.fa), i));
+        if field.temperature == FIELD_HOT {
+            let bytes = hot_elem_bytes(in l.ctx.types, l.ctx.world.k, field.ty) *% width;
+            let lines = add(bytes, COLUMN_ALIGN_BYTES -% 1) / COLUMN_ALIGN_BYTES;
+            stride = add(stride, lines *% COLUMN_ALIGN_BYTES);
+        } else {
+            let id = layout_of(
+                inout layouts,
+                inout l.ctx.types,
+                inout l.ctx.names,
+                in l.ctx.world,
+                field.ty,
+            );
+            let Option::Some(node) = layouts.nodes.try_get(w(id)) else {
+                return 0;
+            };
+            let words = add(w(node.size), COLD_WORD_BYTES -% 1) / COLD_WORD_BYTES;
+            cold_words = add(cold_words, if words == 0 { 1 } else { words });
+        }
+    }
+    let hot = if width == 0 {
+        stride
+    } else {
+        add(stride, width -% 1) / width
+    };
+    let charge = add(hot, cold_words *% COLD_WORD_BYTES);
+    if charge < MIN_ROW_CHARGE_BYTES {
+        MIN_ROW_CHARGE_BYTES
+    } else {
+        charge
+    }
+}
+
+// The lane type of a hot column of type `ty`, and whether it holds `bool`s.
+fn lane_type(in l: L, ty: u32) -> (u64, bool) {
+    let name = l.ctx.types.name(ty);
+    let known = l.ctx.world.k;
+    if name == known.bool_ {
+        (VE_U8, true)
+    } else if name == known.u32_ {
+        (VE_U32, false)
+    } else if name == known.u64_ {
+        (VE_U64, false)
+    } else if name == known.i64_ {
+        (VE_I64, false)
+    } else if name == known.f64_ {
+        (VE_F64, false)
+    } else {
+        (VE_U8, false)
+    }
+}
+
+// The site words of the tiled instruction `inst`, the `global`th: empty when
+// its label names no operation on a tiled struct of the world.
+pub fn tiled_site_words(inout l: L, inst: InstRow, global: u64) -> ChunkSeq[u64] {
+    let mut words = ChunkSeq::new[u64]();
+    let label = l.program.pool_row(l.program.op(inst.a)).label;
+    let mut text = ChunkSeq::new[u8]();
+    l.ctx.names.write(label, inout text);
+    let code = operation(in text.as_slice());
+    if code == 0 {
+        return words;
+    }
+    let mut adt_name: u32 = 0;
+    let mut column: u64 = 0;
+    let mut width: u64 = number_after(in text.as_slice(), in WIDTH_KEY);
+    let mut charge: u64 = 0;
+    let mut region: u64 = 0;
+    let mut elem: u64 = 0;
+    let mut is_bool = false;
+    if code != TL_LEN && code != TL_TILE_COUNT {
+        adt_name = quoted_name(in l, in text.as_slice(), in ADT_KEY);
+        if adt_name == NONE32 {
+            return words;
+        }
+        let index = l.ctx.world.lookup(adt_name);
+        if index == NONE32 {
+            return words;
+        }
+        let adt = l.ctx.world.adt(index);
+        if adt.tile == 0 || adt.vn == 0 {
+            return words;
+        }
+        width = w(adt.tile -% 1);
+        charge = row_charge(inout l, adt, width);
+        if charge == 0 {
+            return words;
+        }
+        if code == TL_COL_GET || code == TL_COL_SET || code == TL_LOAD_TILE_VEC {
+            let name = quoted_name(in l, in text.as_slice(), in FIELD_KEY);
+            if name == NONE32 {
+                return words;
+            }
+            column = inc(w(name));
+            if code == TL_LOAD_TILE_VEC {
+                let variant = l.ctx.world.variant(w(adt.va));
+                let field = l.ctx.world.find_field(variant, name);
+                if field == NONE32 {
+                    return words;
+                }
+                let (lane, flags) = lane_type(in l, l.ctx.world.field(w(field)).ty);
+                elem = lane;
+                is_bool = flags;
+            }
+        }
+        if code == TL_WITH_REGION {
+            let name = quoted_name(in l, in text.as_slice(), in REGION_KEY);
+            if name == NONE32 {
+                return words;
+            }
+            region = inc(w(name));
+        }
+    }
+    words.push(global);
+    words.push(SITE_TILED);
+    words.push(code);
+    words.push(w(adt_name));
+    words.push(column);
+    words.push(width);
+    words.push(charge);
+    words.push(region);
+    words.push(elem);
+    words.push(if is_bool { 1 } else { 0 });
+    words
+}

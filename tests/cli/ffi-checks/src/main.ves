@@ -2,7 +2,7 @@
 // VESPER_FFI_CHECK=<label> selects one opt-in case. "all" includes every case.
 use @vesper-std/env::var;
 use @vesper-std/bytes::views::find;
-use @vesper-std/fs::{IoError, copy, create_dir_all, write, write_stderr};
+use @vesper-std/fs::{IoError, copy, create_dir_all, read, write, write_stderr};
 use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run, set_env};
 use @vesper-test/blackbox::scratch::{close, open, path};
 use @vesper/json-doc::json::{
@@ -41,9 +41,14 @@ const LIBRARY: Str = "src/lib.ves";
 const MAIN: Str = "src/main.ves";
 const SRC: Str = "src";
 const SYS: Str = "sys";
-// The v1 `.vsys` packages the cases check, which `tests/ffi` has in v2.
-const FFI: Str = "tests/cli/ffi-checks/data/v1";
+// The packages the cases check.
+const FFI: Str = "tests/ffi";
+// How a package's manifest reaches the repository root; the copy in the scratch
+// directory names its dependencies from the repository instead.
+const TO_ROOT: Str = "../../../";
 const MISUSE: Str = "tests/fixtures/ffi_handles/misuse";
+// The handle types a misuse fixture names, imported ahead of it.
+const MISUSE_IMPORTS: Str = "use self::sys::aead::{Probe, Sealer, aead_open};\n";
 const CHECK: Str = "check";
 const JSON: Str = "--json";
 const PACKAGE: Str = "pkg";
@@ -138,12 +143,27 @@ fn transfer(in source: Str, in dir: Str, in name: Str) eff [Ffi[StdFs], Fail[IoE
     let _ = copy(in location(in source, in name).as_str(), in location(in dir, in name).as_str());
 }
 
+fn transfer_manifest(in source: Str, in dir: Str, in repo: Str) eff [Ffi[StdFs], Fail[IoError]] {
+    let text = read(in location(in source, in MANIFEST).as_str());
+    let mut rewritten = ChunkSeq::new[u8]();
+    match find(in text.as_slice(), in TO_ROOT.as_bytes()) {
+        Option::Some(at) => {
+            rewritten.extend(in text.as_slice()[0..at]);
+            rewritten.extend(in repo.as_bytes());
+            rewritten.extend(in SEPARATOR.as_bytes());
+            rewritten.extend(in text.as_slice()[at +% TO_ROOT.len()..text.len()]);
+        }
+        Option::None => rewritten.extend(in text.as_slice()),
+    }
+    write(in location(in dir, in MANIFEST).as_str(), in rewritten.as_slice());
+}
+
 fn populate(in d: Doc, id: u64, in dir: Str, in repo: Str) eff [Ffi[StdFs], Fail[IoError]] {
     let name = string(in d, field(in d, id, in PACKAGE));
     let package = location(in location(in repo, in FFI).as_str(), in name.as_str());
     create_dir_all(in location(in dir, in SYS).as_str());
     create_dir_all(in location(in dir, in SRC).as_str());
-    transfer(in package.as_str(), in dir, in MANIFEST);
+    transfer_manifest(in package.as_str(), in dir, in repo);
     let imports = field(in d, id, in IMPORTS);
     for i in 0..items(in d, imports) {
         transfer(in package.as_str(), in dir, in string(in d, item(in d, imports, i)).as_str());
@@ -160,7 +180,10 @@ fn populate(in d: Doc, id: u64, in dir: Str, in repo: Str) eff [Ffi[StdFs], Fail
             in location(in repo, in MISUSE).as_str(),
             in string(in d, fixture).as_str(),
         );
-        let _ = copy(in path.as_str(), in location(in dir, in LIBRARY).as_str());
+        let mut misuse = ChunkSeq::new[u8]();
+        misuse.extend(in MISUSE_IMPORTS.as_bytes());
+        misuse.extend(in read(in path.as_str()).as_slice());
+        write(in location(in dir, in LIBRARY).as_str(), in misuse.as_slice());
     } else {
         let file = if name.as_str() == CALLBACKS {
             location(in dir, in MAIN)

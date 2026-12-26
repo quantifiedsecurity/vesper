@@ -17,7 +17,7 @@
 
 use @vesper/check-data::input::{Ctx, put_world};
 use @vesper/check-data::names::Names;
-use @vesper/check-data::types::{TyKind, debug_type};
+use @vesper/check-data::types::{TyKind, Types, debug_type};
 use @vesper/check-data::util::{add, inc, n32, put_text_words, u32_at, w};
 use @vesper/check-lower-input::lowered_run_source;
 use @vesper/place-ir::{InstRow, Program, put_names, put_program_section, put_types};
@@ -188,7 +188,11 @@ fn needs_site(
     if views.is_view(ii) {
         return true;
     }
-    if inst.op == Op::Handle || inst.op == Op::Closure || inst.op == Op::Try {
+    if inst.op == Op::Handle
+        || inst.op == Op::Closure
+        || inst.op == Op::Try
+        || inst.op == Op::Tiled
+    {
         return true;
     }
     if inst.op == Op::Call {
@@ -687,6 +691,52 @@ fn checked_words_with_bindings(
 
 const MISSING_RUNTIME_ROWS: Str = "run input: dynamic object metadata";
 
+// A function's parameter count is its first header word. Each parameter is its
+// name, pass, projection count, that many projections, type and span.
+const PARAM_FIXED_WORDS: u64 = 6;
+const PARAM_PROJECTIONS_OFFSET: u64 = 2;
+const PARAM_TYPE_OFFSET: u64 = 3;
+
+// Whether `ty` or one of its type arguments is a `dyn` object.
+fn names_dyn(in types: Types, ty: u32, dyn_name: u32) -> bool {
+    let node = types.node(ty);
+    if node.kind == TyKind::Named && node.n != 0 && node.name == dyn_name {
+        return true;
+    }
+    for i in 0..w(node.n) {
+        if names_dyn(in types, types.arg(ty, i), dyn_name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a parameter or an instruction of `p` can hold a dynamic object. A
+// `dyn` type that only a struct or an enum declaration names holds none.
+fn holds_dyn_value(in p: Program, in types: Types, dyn_name: u32) -> bool {
+    for fi in 0..p.fn_count() {
+        let f = p.function(fi);
+        let mut at = inc(f.ha);
+        for i in 0..p.op(f.ha) {
+            let projections = p.op(add(at, PARAM_PROJECTIONS_OFFSET));
+            let ty = n32(p.op(add(add(at, PARAM_TYPE_OFFSET), projections)));
+            if names_dyn(in types, ty, dyn_name) {
+                return true;
+            }
+            at = add(add(at, PARAM_FIXED_WORDS), projections);
+        }
+        for bi in 0..f.bc {
+            let block = p.block(add(f.b0, bi));
+            for k in 0..block.ic {
+                if names_dyn(in types, p.inst(add(block.i0, k)).ty, dyn_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 // Run the checked module using the driver's optimized IR. Atomics are
 // intercepted by name and dynamic objects need vtable rows in the evaluator
 // input.
@@ -746,15 +796,10 @@ pub fn checked_ir_bytes(
     fuel: u64,
     in bindings: Bindings,
 ) -> Result[ChunkSeq[u8], ObservedOutput] {
-    for i in 0..l.ctx.types.nodes.len() {
-        let node = l.ctx.types.node(wrapping_u32(i));
-        if node.kind == TyKind::Named
-            && node.n != 0
-            && node.name == l.ctx.world.k.dyn_
-            && bindings.tables.is_empty()
-        {
-            return Result::Err(declined_observed(in MISSING_RUNTIME_ROWS));
-        }
+    if bindings.tables.is_empty()
+        && holds_dyn_value(in l.program, in l.ctx.types, l.ctx.world.k.dyn_)
+    {
+        return Result::Err(declined_observed(in MISSING_RUNTIME_ROWS));
     }
     let mut why = WHY_LOWERING;
     match checked_words_with_bindings(inout l, in entry, fuel, in bindings, inout why) {

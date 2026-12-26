@@ -38,6 +38,9 @@ const INST_ARM_DROP_BOXED: u64 = 164;
 // A sequence drop slot freed and left empty, where the scope of its binding
 // ends.
 const INST_FREE_SLOT: u64 = 173;
+// A sequence field of a struct drop slot, freed and left empty there. It
+// takes `INST_DROP_BOXED`'s operands.
+const INST_FREE_FIELD: u64 = 174;
 // The deepest type argument searched for a `Slice`; a deeper type counts as
 // one that may hold a view.
 const SLICE_SEARCH_DEPTH: u64 = 16;
@@ -409,7 +412,7 @@ impl Gen {
                 Option::Some(x) => x,
                 Option::None => return false,
             };
-            let fate = self.schedule_release(in h, release, kept, inout schedule);
+            let fate = self.schedule_release(in h, f, release, kept, inout schedule);
             if fate == Fate::Kept {
                 kept = inc(kept);
             } else if fate == Fate::Refused && !release.optional {
@@ -469,6 +472,7 @@ impl Gen {
     fn schedule_release(
         inout self,
         in h: Header,
+        f: FnRow,
         found: Release,
         slot: u64,
         inout schedule.{names, releases, trees}: Schedule,
@@ -512,16 +516,28 @@ impl Gen {
         }
         // A sequence local or field of a local with an owned slot releases its
         // elements through that slot's validated drop tree, which runs early
-        // where the local's scope ends. A field of an `inout` parameter is only
-        // released where a write replaces it, and the write frees it through
-        // the same tree. A whole sequence local without a slot owns nothing
-        // to release here.
+        // where the local's or field's scope ends. A field of an `inout`
+        // parameter is only released where a write replaces it, and the write
+        // frees it through the same tree. A whole sequence local without a slot
+        // owns nothing to release here.
         if place && self.body_seq_type(actual) && contains_box(inout self.ctx, actual) {
             let root = u64_at(in h.lname, id);
-            if !projected && self.body_drop_bit(root) != 0 && self.frees_early(found) {
+            if self.body_drop_bit(root) != 0 && self.frees_early(found) {
                 release.id = id;
-                release.kind = INST_FREE_SLOT;
                 release.source = Source::Place;
+                // A one-field struct held as the sequence is the whole slot.
+                if !projected || direct {
+                    release.kind = INST_FREE_SLOT;
+                } else {
+                    release.tree_at = schedule.trees.len();
+                    if !self.body_seq_release_tree(actual, inout schedule.trees) {
+                        schedule.trees.truncate(release.tree_at);
+                        return Fate::Skipped;
+                    }
+                    release.tree_len = schedule.trees.len() -% release.tree_at;
+                    release.offset = offset;
+                    release.kind = INST_FREE_FIELD;
+                }
                 schedule.releases[? slot] = release;
                 return Fate::Kept;
             }
@@ -538,13 +554,22 @@ impl Gen {
             return Fate::Refused;
         }
         release.id = id;
+        // At a failure exit a pending temporary frees its own sequences and
+        // strings (`body_abort_temps`), so its release frees only the boxes.
+        let pending = release.point == Point::Abort
+            && !place
+            && !projected
+            && self.body_temp_pends(in h, f, found.id);
         let mut tree = false;
         // Whether the tree starts at the base of the value's storage and
         // names the field's offset itself.
         let mut based = false;
         if whole_value {
             release.tree_at = schedule.trees.len();
-            if !self.body_struct_release_tree(actual, projected, inout schedule.trees) {
+            self.boxes_only = pending;
+            let product = self.body_struct_release_tree(actual, projected, inout schedule.trees);
+            self.boxes_only = false;
+            if !product {
                 // An enum, or a field stored inline, that owns nothing but
                 // boxes is released where it is.
                 schedule.trees.truncate(release.tree_at);
@@ -554,16 +579,20 @@ impl Gen {
                     Option::None
                 };
                 // A local's sequences and strings are its drop slot's. A
-                // temporary's go with it (`releases_whole`), except where
-                // only a failure drops it.
+                // temporary's go with it at its normal release
+                // (`releases_whole`).
                 let rest = if place {
                     if self.body_drop_bit(u64_at(in h.lname, id)) != 0 {
                         Rest::Slot
                     } else {
                         Rest::Nobody
                     }
-                } else if !projected && release.point != Point::Abort {
+                } else if projected {
+                    Rest::Nobody
+                } else if release.point != Point::Abort {
                     Rest::Release
+                } else if pending {
+                    Rest::Slot
                 } else {
                     Rest::Nobody
                 };
@@ -691,7 +720,10 @@ pub fn append_releases(
             words.push(r.id);
             words.push(0);
             words.push(ABSENT);
-            if r.kind == INST_DROP_BOXED || r.kind == INST_ARM_DROP_BOXED {
+            if r.kind == INST_DROP_BOXED
+                || r.kind == INST_ARM_DROP_BOXED
+                || r.kind == INST_FREE_FIELD
+            {
                 // The operands: the value's source, the field offset and
                 // the drop tree.
                 words.push(add(DROP_BOXED_HEADER, r.tree_len));

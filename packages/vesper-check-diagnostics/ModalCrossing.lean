@@ -6,8 +6,10 @@ def sinkPass : UInt8 := 2
 
 variable (facts : UInt32 → UInt32 → UInt64) (marks : UInt32 → UInt64)
   (caller missing : UInt32) (lists : Array ListRef) (required : FnNode → UInt32 → UInt64)
-  (foreignCall : UInt32 → Bool) (read : ReadExpr) (prior : Option GateDiagnostic) (selfArg : Bool)
-  (f : FnNode) (p : ParamNode) (v : Value) (pass : UInt8) (e : ExprNode) (arg : UInt32)
+  (headName : UInt32 → UInt32) (beyond : UInt32 → UInt64 → UInt64)
+  (isSelf : UInt32 → Bool) (receiverBounds : UInt32 → UInt32 → UInt64)
+  (foreignCall : UInt32 → Bool) (read : ReadExpr) (prior : Option GateDiagnostic) (selfArg adopted : Bool)
+  (id : UInt32) (f : FnNode) (p : ParamNode) (v : Value) (pass : UInt8) (e : ExprNode) (arg : UInt32)
 
 def record (reason : GateReason) (site : ExprNode) : Option GateDiagnostic :=
   prior.or (some ⟨reason, site.start.toUInt64, site.end.toUInt64⟩)
@@ -38,7 +40,7 @@ def mode (need : UInt64) : Option GateDiagnostic :=
   else prior
 
 theorem mode_exact (need : UInt64) :
-    «$block_argument_crossing_24» need layout marks arg caller missing pass read prior facts v =
+    «$block_argument_crossing_33» need layout marks arg caller missing pass read prior facts v =
       ((), mode facts marks caller missing read prior v pass arg need) := by
   by_cases ex : pass = inoutPass
   · unfold inoutPass at ex
@@ -55,16 +57,16 @@ def diagnostic (need : UInt64) (order : Bool) : Option GateDiagnostic :=
   mode facts marks caller missing read state v pass arg need
 
 theorem diagnostic_exact (need : UInt64) (order : Bool) :
-    «$block_argument_crossing_15» need layout marks arg caller e missing pass read prior facts v order =
+    «$block_argument_crossing_24» need layout marks arg caller e missing pass read prior facts v order =
       ((), diagnostic facts marks caller missing read prior v pass e arg need order) := by
-  cases order <;> simp [diagnostic, Id.run, pure, first_error, -«$block_argument_crossing_24», mode_exact]
+  cases order <;> simp [diagnostic, Id.run, pure, first_error, -«$block_argument_crossing_33», mode_exact]
 
 theorem order_exact (need formal : UInt64) (moved : Bool) :
-    «$block_argument_crossing_12» need layout moved marks arg caller e f foreignCall missing pass
+    «$block_argument_crossing_21» need layout moved marks arg caller e f foreignCall missing pass
       read prior facts v formal =
       ((), diagnostic facts marks caller missing read prior v pass e arg need
         (loses_order v.bits need formal moved layout || foreignOrder foreignCall f v pass)) := by
-  simp [Id.run, pure, -«$block_argument_crossing_15», diagnostic_exact, foreignOrder, Dispatch.inPass]
+  simp [Id.run, pure, -«$block_argument_crossing_24», diagnostic_exact, foreignOrder, Dispatch.inPass]
   grind
 
 def orderFailure (need : UInt64) : Bool :=
@@ -73,29 +75,31 @@ def orderFailure (need : UInt64) : Bool :=
   loses_order v.bits need formal moved layout || foreignOrder foreignCall f v pass
 
 theorem required_exact (need : UInt64) :
-    «$block_argument_crossing_6» marks arg caller e f foreignCall missing p pass read prior facts v need =
+    «$block_argument_crossing_15» need marks arg caller e f foreignCall missing p pass read prior facts v =
       ((), diagnostic facts marks caller missing read prior v pass e arg need
         (orderFailure facts foreignCall f p v pass need)) := by
-  simp [Id.run, pure, GraphRun.actual_layout, -«$block_argument_crossing_12», order_exact,
+  simp [Id.run, pure, GraphRun.actual_layout, -«$block_argument_crossing_21», order_exact,
     orderFailure, sinkPass]
   grind
 
 def demand : UInt64 :=
-  if selfArg && list_len lists f.generics != 0 then marks p.ty else required f p.ty
+  let base := if selfArg && list_len lists f.generics != 0 then marks p.ty else required f p.ty
+  let shaped := if adopted then beyond (headName p.ty) base else base
+  if selfArg || isSelf p.name then shaped ||| receiverBounds id f.name else shaped
 
-def check := argument_crossing facts marks caller missing lists required foreignCall read prior selfArg f p v pass e arg
+def check := argument_crossing facts marks caller missing lists required headName beyond isSelf receiverBounds foreignCall read prior selfArg adopted id f p v pass e arg
 
 theorem check_exact :
-    let need := demand marks lists required selfArg f p
-    check facts marks caller missing lists required foreignCall read prior selfArg f p v pass e arg =
+    let need := demand marks lists required headName beyond isSelf receiverBounds selfArg adopted id f p
+    check facts marks caller missing lists required headName beyond isSelf receiverBounds foreignCall read prior selfArg adopted id f p v pass e arg =
       ((), diagnostic facts marks caller missing read prior v pass e arg need
         (orderFailure facts foreignCall f p v pass need)) := by
-  simp [check, argument_crossing, Id.run, pure, -«$block_argument_crossing_6», required_exact, demand]
+  simp [check, argument_crossing, Id.run, pure, -«$block_argument_crossing_15», required_exact, demand]
   grind
 
 theorem rejected :
-    let need := demand marks lists required selfArg f p
-    (check facts marks caller missing lists required foreignCall read prior selfArg f p v pass e arg).2.isSome = true ↔
+    let need := demand marks lists required headName beyond isSelf receiverBounds selfArg adopted id f p
+    (check facts marks caller missing lists required headName beyond isSelf receiverBounds foreignCall read prior selfArg adopted id f p v pass e arg).2.isSome = true ↔
       prior.isSome = true ∨ callRejected v.bits need (facts p.ty f.generics) (pass == sinkPass)
         (exclusive facts marks caller missing v pass) = true ∨ foreignOrder foreignCall f v pass = true := by
   rw [check_exact]
@@ -103,7 +107,7 @@ theorem rejected :
   all_goals grind
 
 theorem preserved (earlier : GateDiagnostic) :
-    (check facts marks caller missing lists required foreignCall read (some earlier) selfArg f p v pass e arg).2 =
+    (check facts marks caller missing lists required headName beyond isSelf receiverBounds foreignCall read (some earlier) selfArg adopted id f p v pass e arg).2 =
       some earlier := by
   rw [check_exact]
   simp [diagnostic, mode, record, Option.or]
@@ -112,8 +116,8 @@ theorem argument_origins {n k : Nat} (ds : Declarations n) (ok : accepted ds k)
     (actual formal : Ty) (extra : UInt64)
     (observed : v.bits = fieldFacts ds [] (sourceRun ds k) actual ||| extra)
     (parameter : facts p.ty f.generics = fieldFacts ds [] (sourceRun ds k) formal) :
-    let need := demand marks lists required selfArg f p
-    (check facts marks caller missing lists required foreignCall read none selfArg f p v pass e arg).2.isSome = true ↔
+    let need := demand marks lists required headName beyond isSelf receiverBounds selfArg adopted id f p
+    (check facts marks caller missing lists required headName beyond isSelf receiverBounds foreignCall read none selfArg adopted id f p v pass e arg).2.isSome = true ↔
       (pass = sinkPass ∧ actualOrigin ds actual extra .order ∧
         ¬ (typeOrigin ds [] formal (restriction .order) ∨ has need (restriction .order) = true)) ∨
       (malformedUsage need = true ∨ ∃ a, has need (positive a) = true ∧
@@ -121,7 +125,7 @@ theorem argument_origins {n k : Nat} (ds : Declarations n) (ok : accepted ds k)
       (exclusive facts marks caller missing v pass = true ∧ actualOrigin ds actual extra .contention) ∨
       (actualOrigin ds actual extra .order ∧ pass ≠ Dispatch.inPass ∧ foreignCall f.effects = true) := by
   dsimp only
-  have test := rejected facts marks caller missing lists required foreignCall read none selfArg f p v pass e arg
+  have test := rejected facts marks caller missing lists required headName beyond isSelf receiverBounds foreignCall read none selfArg adopted id f p v pass e arg
   dsimp only at test
   rw [test]
   have bit : (v.bits &&& layout.lifo != 0) = true ↔ actualOrigin ds actual extra .order := by

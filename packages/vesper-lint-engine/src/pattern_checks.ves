@@ -1,0 +1,186 @@
+// The checks of `match` arms: integer patterns that overlap (L0603) and a `_`
+// arm over an enum (L0633).
+use @vesper/ast::{
+    Ast,
+    EX_BLOCK,
+    EX_IF,
+    EX_TUPLE,
+    ExprNode,
+    LIT_INT,
+    LIT_WIDE_INT,
+    PAT_CONSTRUCTOR,
+    PAT_RANGE,
+    PatNode,
+    RANGE_INCLUSIVE,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+};
+use @vesper/check-data::names::OR_PATTERN;
+use @vesper/check-lower-input::lint_name_bytes;
+use @vesper/front::Tokens;
+use @vesper/front::kinds::k_match;
+use @vesper/lint::checks::{CheckedRule, EmptyBoundsCheck, RestrictionCheck, check_id};
+
+use self::check_syntax::literal_value;
+use self::idioms::{IdiomFinding, add_finding, token_at, token_kind};
+
+const EX_MATCH: u8 = 14;
+const PAT_WILD: u8 = 1;
+const PAT_LITERAL: u8 = 3;
+// A match holds a pattern and a body per arm, an or-pattern a label and a
+// pattern per alternative.
+const PAIR_WORDS: u64 = 2;
+const PAIR_VALUE: u64 = 1;
+const PATH_SEPARATOR: u8 = 58;
+const MAX_OVERLAP_COMPARISONS: u64 = 65536;
+
+// The integers one alternative of an arm matches.
+copy struct Covered {
+    arm: u64,
+    low: i64,
+    high: i64,
+}
+
+pub fn pattern_checks(
+    in ast: Ast,
+    in tokens: Tokens,
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind != EX_MATCH
+        || token_kind(in tokens, token_at(in tokens, widen_u64(e.start))) != k_match()
+    {
+        return;
+    }
+    overlapping_arms(in ast, e, fi, inout r#out);
+    wildcard_arm(in ast, e, fi, inout r#out);
+}
+
+// A guard is lowered to an `if` whose other branch is an empty span.
+pub fn guarded(in ast: Ast, body: u32) -> bool {
+    let e = expr_at(in ast, body);
+    if e.kind != EX_IF || e.c == none() {
+        return false;
+    }
+    let other = expr_at(in ast, e.c);
+    other.kind == EX_TUPLE && other.start == other.end
+}
+
+fn literal_pattern(in ast: Ast, id: u32) -> Option[i64] {
+    let pat = pat_at(in ast, id);
+    if pat.kind != PAT_LITERAL {
+        return Option::None;
+    }
+    literal_value(lit_at(in ast, pat.a))
+}
+
+fn covered_by(in ast: Ast, id: u32, arm: u64, inout covered: ChunkSeq[Covered]) {
+    let pat = pat_at(in ast, id);
+    if pat.kind == PAT_RANGE {
+        if let Option::Some(low) = literal_pattern(in ast, pat.a) {
+            if let Option::Some(last) = literal_pattern(in ast, pat.b) {
+                let high = if pat.c == RANGE_INCLUSIVE {
+                    last
+                } else {
+                    last -% 1
+                };
+                if low <= high {
+                    covered.push(Covered { arm, low, high });
+                }
+            }
+        }
+    } else if let Option::Some(value) = literal_pattern(in ast, id) {
+        covered.push(Covered { arm, low: value, high: value });
+    }
+}
+
+fn or_pattern(in ast: Ast, pat: PatNode) -> bool {
+    pat.kind == PAT_CONSTRUCTOR
+        && lint_name_bytes(in ast, pat.a).as_slice().eq(in OR_PATTERN.as_bytes())
+}
+
+// An arm may overlap an earlier one only by covering all of it and more, which
+// is how a special case is written before the general one.
+fn overlapping_arms(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let arms = list_len(in ast, e.b) / PAIR_WORDS;
+    let mut earlier = ChunkSeq::new[Covered]();
+    let mut comparisons: u64 = 0;
+    for arm in 0..arms {
+        let at = arm *% PAIR_WORDS;
+        let id = list_at(in ast, e.b, at);
+        let pat = pat_at(in ast, id);
+        let mut current = ChunkSeq::new[Covered]();
+        if or_pattern(in ast, pat) {
+            for i in 0..list_len(in ast, pat.b) / PAIR_WORDS {
+                let part = list_at(in ast, pat.b, (i *% PAIR_WORDS) +% PAIR_VALUE);
+                covered_by(in ast, part, arm, inout current);
+            }
+        } else {
+            covered_by(in ast, id, arm, inout current);
+        }
+        let mut overlaps = false;
+        for now in current.as_slice() {
+            for before in earlier.as_slice() {
+                if comparisons == MAX_OVERLAP_COMPARISONS {
+                    return;
+                }
+                comparisons = comparisons +% 1;
+                let meet = now.low <= before.high && before.low <= now.high;
+                let widens = now.low <= before.low
+                    && before.high <= now.high
+                    && (now.low < before.low || before.high < now.high);
+                if meet && !widens {
+                    overlaps = true;
+                }
+            }
+        }
+        if overlaps {
+            let code = check_id(CheckedRule::EmptyBounds, EmptyBoundsCheck::MatchOverlappingArm);
+            add_finding(inout r#out, code, fi, widen_u64(pat.start), widen_u64(pat.end), 0);
+        }
+        // A guarded arm may decline a value that a later arm then takes.
+        if !guarded(in ast, list_at(in ast, e.b, at +% PAIR_VALUE)) {
+            earlier.extend(in current.as_slice());
+        }
+    }
+}
+
+// Whether the pattern names a variant by its path.
+fn names_variant(in ast: Ast, id: u32) -> bool {
+    let pat = pat_at(in ast, id);
+    if pat.kind != PAT_CONSTRUCTOR {
+        return false;
+    }
+    let name = lint_name_bytes(in ast, pat.a);
+    for i in 0..name.len() {
+        if name.try_get(i) == Option::Some(PATH_SEPARATOR) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wildcard_arm(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let arms = list_len(in ast, e.b) / PAIR_WORDS;
+    let mut variants = false;
+    for arm in 0..arms {
+        let id = list_at(in ast, e.b, arm *% PAIR_WORDS);
+        variants = variants || names_variant(in ast, id);
+    }
+    if !variants {
+        return;
+    }
+    for arm in 0..arms {
+        let pat = pat_at(in ast, list_at(in ast, e.b, arm *% PAIR_WORDS));
+        // Lowering adds `_` arms of its own, with no span.
+        if pat.kind == PAT_WILD && pat.start < pat.end {
+            let code = check_id(CheckedRule::Restriction, RestrictionCheck::WildcardEnumMatchArm);
+            add_finding(inout r#out, code, fi, widen_u64(pat.start), widen_u64(pat.end), 0);
+        }
+    }
+}

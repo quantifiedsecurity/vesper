@@ -1,0 +1,113 @@
+// The check of L0606 for a `for` loop whose body writes to the end of its
+// range, which the range has already read. A write to the start is left
+// alone: a loop that compacts in place reuses that variable as its cursor. So
+// is a write in a block that then breaks or returns.
+use @vesper/ast::{
+    ArgNode,
+    Ast,
+    EX_BLOCK,
+    EX_CALL,
+    EX_NAME,
+    ExprNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+    stmt_at,
+};
+use @vesper/ast::generators::STMT_EXPR;
+use @vesper/check-data::types::TyPass;
+use @vesper/lint::checks::{CheckedRule, IgnoredCheck, check_id};
+
+use @vesper-std/arena::idx_from_raw;
+
+use self::idioms::{EX_ASSIGN, IdiomFinding, add_finding, expression_walk, same_place_ast};
+
+const EX_FOR: u8 = 18;
+const EX_RANGE: u8 = 19;
+const EX_BREAK: u8 = 20;
+const EX_RETURN: u8 = 21;
+
+copy struct Span {
+    start: u32,
+    end: u32,
+}
+
+pub fn range_bound_checks(in ast: Ast, e: ExprNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    if e.kind != EX_FOR {
+        return;
+    }
+    let range = expr_at(in ast, e.b);
+    if range.kind != EX_RANGE {
+        return;
+    }
+    let mut writes = ChunkSeq::new[Span]();
+    let mut leaving = ChunkSeq::new[Span]();
+    let mut walk = expression_walk(in ast, true);
+    walk.start(e.c);
+    while let Option::Some(id) = walk.next(in ast) {
+        let node = expr_at(in ast, id);
+        if leaves_loop(in ast, node) {
+            leaving.push(Span { start: node.start, end: node.end });
+        }
+        if writes_to(in ast, node, range.b) {
+            writes.push(Span { start: node.start, end: node.end });
+        }
+    }
+    for write in writes.as_slice() {
+        if !within_any(in leaving.as_slice(), write) {
+            let code = check_id(CheckedRule::IgnoredValue, IgnoredCheck::MutRangeBound);
+            add_finding(inout r#out, code, fi, widen_u64(write.start), widen_u64(write.end), 0);
+        }
+    }
+}
+
+// Whether `e` is a block whose last expression breaks or returns.
+fn leaves_loop(in ast: Ast, e: ExprNode) -> bool {
+    if e.kind != EX_BLOCK {
+        return false;
+    }
+    let mut last = e.b;
+    let count = list_len(in ast, e.a);
+    if last == none() && count != 0 {
+        let stmt = stmt_at(in ast, list_at(in ast, e.a, count -% 1));
+        if stmt.kind == STMT_EXPR {
+            last = stmt.value;
+        }
+    }
+    if last == none() {
+        return false;
+    }
+    let kind = expr_at(in ast, last).kind;
+    kind == EX_BREAK || kind == EX_RETURN
+}
+
+fn within_any(in spans: Slice[Span], inner: Span) -> bool {
+    for span in spans {
+        if span.start <= inner.start && inner.end <= span.end {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `e` assigns the bound or lends it `inout`. Only names and field
+// paths can be written.
+fn writes_to(in ast: Ast, e: ExprNode, bound: u32) -> bool {
+    if e.kind == EX_ASSIGN {
+        return same_place_ast(in ast, e.b, bound);
+    }
+    if e.kind != EX_CALL {
+        return false;
+    }
+    for i in 0..list_len(in ast, e.c) {
+        let arg = ast.args.get_or(
+            idx_from_raw[ArgNode](list_at(in ast, e.c, i)),
+            ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
+        );
+        if arg.pass == TyPass::Inout && same_place_ast(in ast, arg.expr, bound) {
+            return true;
+        }
+    }
+    false
+}

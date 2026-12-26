@@ -16,6 +16,7 @@
 // closures and handlers nothing outlives its activation but the returned
 // value, so a return truncates all four.
 
+use @vesper-std/sugar::guard;
 use @vesper-std/toml::debug::put_debug_str;
 use @vesper/alloc::{
     Book,
@@ -1442,8 +1443,10 @@ fn install(inout machine: M) {
     for i in 0..machine.program.op(alias_at) {
         let pair_at = add(inc(alias_at), i *% ALIAS_PAIR_WORDS);
         let name = n32(machine.program.op(pair_at));
-        let bound_index = binding(in machine, n32(machine.program.op(inc(pair_at))));
-        if bound_index != NONE64 {
+        if let Option::Some(bound_index) = binding(
+            in machine,
+            n32(machine.program.op(inc(pair_at))),
+        ) {
             let env_entry = entry(in machine, bound_index);
             let seg_start = machine.segs.len();
             for j in 0..env_entry.seg_count {
@@ -1628,11 +1631,11 @@ fn handler_state(in machine: M, handler: Fr) -> Val {
 // (symbol + 1, or 0) the raising activation's evidence names: the
 // innermost handler with that key, else the innermost of the effect.
 fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
-    let found = find_target(inout machine, effect, key, label);
+    let target = find_target(inout machine, effect, key, label);
     if machine.declined {
         return;
     }
-    if found == NONE64 {
+    guard let Option::Some(found) = target else {
         if (machine.foreign_host && is_foreign_effect(in machine, effect))
             || (machine.task_host && is_task_effect(in machine, effect))
         {
@@ -1651,7 +1654,7 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
             put_sym(inout machine.message, in machine.ctx.names, op_name);
         }
         return;
-    }
+    };
     let handler = stack_at(in machine, found);
     let state = handler_state(in machine, handler);
     let cont = capture(inout machine, found);
@@ -1755,8 +1758,7 @@ fn clause_places(in machine: M, cell_base: u64, cont_cells: u64) -> ClausePlaces
         let seg_start = segs.len();
         let root = u64_at(in machine.arg_roots, j);
         if root != 0 {
-            let bound_index = binding(in machine, n32(root -% 1));
-            if bound_index != NONE64 {
+            if let Option::Some(bound_index) = binding(in machine, n32(root -% 1)) {
                 let env_entry = entry(in machine, bound_index);
                 if env_entry.cell >= cell_base {
                     born = add(cont_cells, env_entry.cell -% cell_base);
@@ -1824,9 +1826,9 @@ fn bind_clause_place(
 
 // The stack index of the handler an operation of `effect` with instance
 // key `key` and label `label` (each symbol + 1, or 0) reaches (`target` of
-// `Value::EffectOp`), or NONE64.
-pub fn find_target(inout machine: M, effect: u32, key: u64, label: u64) -> u64 {
-    let mut found = NONE64;
+// `Value::EffectOp`), when one is installed.
+pub fn find_target(inout machine: M, effect: u32, key: u64, label: u64) -> Option[u64] {
+    let mut found: Option[u64] = Option::None;
     if label != 0 {
         // A lowered dereference carries the normalized capability, not
         // the source spelling. Resolve it before a same-named inner handler.
@@ -1839,10 +1841,10 @@ pub fn find_target(inout machine: M, effect: u32, key: u64, label: u64) -> u64 {
         }
         found = find_labelled(inout machine, label);
     }
-    if found == NONE64 && key != 0 {
+    if found.is_none() && key != 0 {
         found = find_handler(inout machine, key, effect);
     }
-    if found == NONE64 {
+    if found.is_none() {
         found = find_handler(inout machine, 0, effect);
     }
     found
@@ -1999,28 +2001,30 @@ fn hold_writers(inout machine: M, handler: Fr, holder: u64) {
     }
 }
 
-fn continuation_index(in machine: M, serial: u64) -> u64 {
+fn continuation_index(in machine: M, serial: u64) -> Option[u64] {
     for i in 0..machine.conts.len() {
         if kt_at(in machine, i).serial == serial {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 // The index of continuation `serial` when its clause frames are in the
-// snapshot of continuation `host`, directly or through others, or NONE64.
-fn hosted_in(in machine: M, serial: u64, host: u64) -> u64 {
+// snapshot of continuation `host`, directly or through others.
+fn hosted_in(in machine: M, serial: u64, host: u64) -> Option[u64] {
     let found = continuation_index(in machine, serial);
     let mut at = found;
-    while at != NONE64 {
-        let above = kt_at(in machine, at).host;
+    loop {
+        guard let Option::Some(index) = at else {
+            return Option::None;
+        };
+        let above = kt_at(in machine, index).host;
         if above == host {
             return found;
         }
         at = continuation_index(in machine, above);
     }
-    NONE64
 }
 
 // Continuation `k`'s frames are going back on the stack, `saved_cells` cells
@@ -2047,10 +2051,9 @@ fn move_writers(
         if holder == k.serial {
             let ok = machine.clos_holders.try_set(slot, HOLDER_STACK);
         } else {
-            let inner = hosted_in(in machine, holder, k.serial);
-            if inner == NONE64 {
+            guard let Option::Some(inner) = hosted_in(in machine, holder, k.serial) else {
                 continue;
-            }
+            };
             cell_stop = kt_at(in machine, inner).cell_base;
             seg_stop = kt_at(in machine, inner).seg_base;
         }
@@ -2298,8 +2301,8 @@ fn spells(in machine: M, sym: u32, in text: Str) -> bool {
     machine.ctx.names.spells(sym, in text.as_bytes())
 }
 
-// `s.parse::<usize>()` of a symbol's text, or NONE64.
-fn index_of(in machine: M, sym: u32) -> u64 {
+// `s.parse::<usize>()` of a symbol's text.
+fn index_of(in machine: M, sym: u32) -> Option[u64] {
     let text_start = machine.ctx.names.start(sym);
     let text_end = machine.ctx.names.end(sym);
     let mut digit_start = text_start;
@@ -2307,21 +2310,21 @@ fn index_of(in machine: M, sym: u32) -> u64 {
         digit_start = inc(digit_start);
     }
     if digit_start >= text_end {
-        return NONE64;
+        return Option::None;
     }
     let mut value: u64 = 0;
     for j in digit_start..text_end {
         let byte = u8_at(in machine.ctx.names.text, j);
         if byte < 48 || byte > 57 {
-            return NONE64;
+            return Option::None;
         }
         let digit = widen_u64(byte -% 48);
         if value > 1844674407370955161 || (value == 1844674407370955161 && digit > 5) {
-            return NONE64;
+            return Option::None;
         }
         value = (value *% 10) +% digit;
     }
-    value
+    Option::Some(value)
 }
 
 // The symbol of the text after the last `::` of `sym` (`rsplit("::")`).
@@ -2359,8 +2362,8 @@ pub fn short_of(inout machine.{ctx.names, short_syms}: M, sym: u32) -> u32 {
     short_sym
 }
 
-// `World::constructor(name)`: the variant's symbol, or NONE32.
-fn ctor_of(in machine: M, sym: u32) -> u32 {
+// `World::constructor(name)`: the variant's symbol.
+fn ctor_of(in machine: M, sym: u32) -> Option[u32] {
     let text_start = machine.ctx.names.start(sym);
     let text_end = machine.ctx.names.end(sym);
     let mut sep_count: u64 = 0;
@@ -2381,7 +2384,7 @@ fn ctor_of(in machine: M, sym: u32) -> u32 {
         }
     }
     if sep_count > 1 {
-        return NONE32;
+        return Option::None;
     }
     let mut qualifier = NONE32;
     let mut short_sym = sym;
@@ -2397,13 +2400,13 @@ fn ctor_of(in machine: M, sym: u32) -> u32 {
         qualifier = machine.ctx.names.lookup(in qual_text[0..qual_text.len()]);
         short_sym = machine.ctx.names.lookup(in short_text[0..short_text.len()]);
         if qualifier == NONE32 || short_sym == NONE32 {
-            return NONE32;
+            return Option::None;
         }
     }
     if constructor(in machine.ctx.world, qualifier, short_sym) == NONE64 {
-        NONE32
+        Option::None
     } else {
-        short_sym
+        Option::Some(short_sym)
     }
 }
 
@@ -3498,8 +3501,11 @@ pub fn scan(inout machine: M) {
                     let ok = machine.aux.try_set(inst_id, code);
                 } else if op == Op::Data {
                     let ctor = ctor_of(in machine, n32(machine.program.op(operand_at)));
-                    let ok = machine.aux
-                        .try_set(inst_id, if ctor == NONE32 { 0 } else { inc(w(ctor)) });
+                    let word = match ctor {
+                        Option::Some(sym) => inc(w(sym)),
+                        Option::None => 0,
+                    };
+                    let ok = machine.aux.try_set(inst_id, word);
                 } else if op == Op::Call {
                     let callee = n32(machine.program.op(operand_at));
                     let callee_index = fn_index(in machine, callee);
@@ -3654,14 +3660,14 @@ pub fn push_kid(inout machine.{kid_names, kids}: M, name: u32, value: Val) {
     machine.kid_names.push(name);
 }
 
-// The index of field `name` of a data value, or NONE64.
-pub fn field_index(in machine: M, aggregate: Agg, name: u32) -> u64 {
+// The index of field `name` of a data value.
+pub fn field_index(in machine: M, aggregate: Agg, name: u32) -> Option[u64] {
     for i in 0..aggregate.kid_count {
         if u32_at(in machine.kid_names, add(aggregate.kid_start, i)) == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 pub fn sym_less(in machine: M, lhs: u32, rhs: u32) -> bool {
@@ -3705,7 +3711,9 @@ pub fn field_order(in machine: M, aggregate: Agg, numeric: bool) -> ChunkSeq[u64
             let prev_sym = u32_at(in machine.kid_names, add(aggregate.kid_start, prev_field));
             let cur_sym = u32_at(in machine.kid_names, add(aggregate.kid_start, cur_field));
             let less = if numeric {
-                index_of(in machine, cur_sym) < index_of(in machine, prev_sym)
+                // A numeric order only compares names that are all numbers.
+                index_of(in machine, cur_sym).unwrap_or(0)
+                    < index_of(in machine, prev_sym).unwrap_or(0)
             } else {
                 sym_less(in machine, cur_sym, prev_sym)
             };
@@ -3852,7 +3860,7 @@ fn render(in machine: M, value: Val, inout r#out: ChunkSeq[u8], items: bool, dep
         let mut numeric = true;
         for i in 0..aggregate.kid_count {
             if index_of(in machine, u32_at(in machine.kid_names, add(aggregate.kid_start, i)))
-                == NONE64
+                .is_none()
             {
                 numeric = false;
             }
@@ -3974,14 +3982,13 @@ fn equal(in machine: M, lhs: Val, rhs: Val) -> bool {
             return false;
         }
         for i in 0..lhs_agg.kid_count {
-            let rhs_field = field_index(
+            guard let Option::Some(rhs_field) = field_index(
                 in machine,
                 rhs_agg,
                 u32_at(in machine.kid_names, add(lhs_agg.kid_start, i)),
-            );
-            if rhs_field == NONE64 {
+            ) else {
                 return false;
-            }
+            };
             if !equal(
                 in machine,
                 kid(in machine, add(lhs_agg.kid_start, i)),
@@ -4003,18 +4010,17 @@ fn equal(in machine: M, lhs: Val, rhs: Val) -> bool {
 fn child(in machine: M, value: Val, seg: u32, inout err: u64) -> u64 {
     let aggregate = agg(in machine, value);
     if value.tag == T_DATA {
-        let index = field_index(in machine, aggregate, seg);
-        if index == NONE64 {
+        guard let Option::Some(index) = field_index(in machine, aggregate, seg) else {
             err = 1;
-        }
+            return NONE64;
+        };
         return index;
     }
     if value.tag == T_TUPLE {
-        let index = index_of(in machine, seg);
-        if index == NONE64 {
+        guard let Option::Some(index) = index_of(in machine, seg) else {
             err = 2;
-            return index;
-        }
+            return NONE64;
+        };
         if index >= aggregate.kid_count {
             err = 3;
             return NONE64;
@@ -4049,25 +4055,25 @@ fn element_segment(inout machine.{ctx.names}: M, i: u64) -> u32 {
     machine.ctx.names.intern(in text[0..text.len()])
 }
 
-// The element index of segment `seg` (`element_index`), or NONE64.
-fn element_index(in machine: M, seg: u32) -> u64 {
+// The element index of segment `seg` (`element_index`).
+fn element_index(in machine: M, seg: u32) -> Option[u64] {
     let text_start = machine.ctx.names.start(seg);
     let text_end = machine.ctx.names.end(seg);
     if text_start >= text_end || u8_at(in machine.ctx.names.text, text_start) != ELEMENT_MARK {
-        return NONE64;
+        return Option::None;
     }
     let mut value: u64 = 0;
     for j in inc(text_start)..text_end {
         let byte = u8_at(in machine.ctx.names.text, j);
         if byte < ASCII_ZERO || byte > ASCII_NINE || value > ELEMENT_INDEX_LIMIT {
-            return NONE64;
+            return Option::None;
         }
         value = add(value *% DECIMAL_RADIX, widen_u64(byte -% ASCII_ZERO));
     }
     if inc(text_start) == text_end {
-        return NONE64;
+        return Option::None;
     }
-    value
+    Option::Some(value)
 }
 
 // `slot_get` of `cells[cell]` along `machine.path`.
@@ -4078,16 +4084,17 @@ fn read_path(inout machine: M, cell: u64) -> Val {
     };
     for i in 0..machine.path.len() {
         let seg = u32_at(in machine.path, i);
-        if value.tag == T_SEQ && element_index(in machine, seg) != NONE64 {
-            // An element view (§13): the element of the sequence.
-            let view = seq_view(inout machine, value);
-            let element = element_index(in machine, seg);
-            if element >= view.len {
-                fail(inout machine, "element view out of bounds");
-                return undef();
+        if value.tag == T_SEQ {
+            if let Option::Some(element) = element_index(in machine, seg) {
+                // An element view (§13): the element of the sequence.
+                let view = seq_view(inout machine, value);
+                if element >= view.len {
+                    fail(inout machine, "element view out of bounds");
+                    return undef();
+                }
+                value = item(in machine, view, element);
+                continue;
             }
-            value = item(in machine, view, element);
-            continue;
         }
         let mut err: u64 = 0;
         let child_index = child(in machine, value, seg, inout err);
@@ -4120,21 +4127,27 @@ fn put_path(inout machine: M, value: Val, seg_index: u64, new: Val) -> Val {
         return new;
     }
     let seg = u32_at(in machine.path, seg_index);
-    if value.tag == T_SEQ && element_index(in machine, seg) != NONE64 {
-        // An element view (§13): the sequence is shared, so the element is
-        // written in place.
-        let view = seq_view(inout machine, value);
-        let element = element_index(in machine, seg);
-        if element >= view.len {
-            fail(inout machine, "index out of bounds");
-            return undef();
+    if value.tag == T_SEQ {
+        if let Option::Some(element) = element_index(in machine, seg) {
+            // An element view (§13): the sequence is shared, so the element is
+            // written in place.
+            let view = seq_view(inout machine, value);
+            if element >= view.len {
+                fail(inout machine, "index out of bounds");
+                return undef();
+            }
+            let inner = put_path(
+                inout machine,
+                item(in machine, view, element),
+                inc(seg_index),
+                new,
+            );
+            if machine.failed {
+                return undef();
+            }
+            set_item(inout machine, view, element, inner);
+            return value;
         }
-        let inner = put_path(inout machine, item(in machine, view, element), inc(seg_index), new);
-        if machine.failed {
-            return undef();
-        }
-        set_item(inout machine, view, element, inner);
-        return value;
     }
     let mut err: u64 = 0;
     let child_index = child(in machine, value, seg, inout err);
@@ -4184,18 +4197,18 @@ fn write_path(inout machine: M, cell: u64, new: Val) {
     }
 }
 
-// The latest binding of `name` in the current activation, or NONE64.
-pub fn binding(in machine: M, name: u32) -> u64 {
+// The latest binding of `name` in the current activation.
+pub fn binding(in machine: M, name: u32) -> Option[u64] {
     let mut index = machine.env.len();
     loop {
         if index <= machine.frame.env_base {
-            return NONE64;
+            return Option::None;
         }
         index = index -% 1;
         match machine.env.try_get(index) {
             Option::Some(env_entry) => {
                 if env_entry.name == name {
-                    return index;
+                    return Option::Some(index);
                 }
             },
             Option::None => {},
@@ -4223,8 +4236,7 @@ fn slot_path(inout machine.{path, segs}: M, env_entry: En) {
 // reusing the entry's own cell: nothing else refers to it once no call is
 // in flight. The environment stays as small as Rust's.
 fn bind_new(inout machine: M, name: u32, value: Val) {
-    let bound_index = binding(in machine, name);
-    if bound_index != NONE64 {
+    if let Option::Some(bound_index) = binding(in machine, name) {
         let env_entry = entry(in machine, bound_index);
         if env_entry.seg_count == 0 && env_entry.cell >= machine.frame.cell_base {
             let ok = machine.cells.try_set(env_entry.cell, value);
@@ -4274,9 +4286,8 @@ fn bind_element_view(inout machine: M, at: u64) {
     let cell = machine.cells.len();
     machine.cells.push(seq);
     let name = n32(name_word -% 1);
-    let bound_index = binding(in machine, name);
     let bound = En { name, cell, seg_start, seg_count: 1 };
-    if bound_index != NONE64 {
+    if let Option::Some(bound_index) = binding(in machine, name) {
         let ok = machine.env.try_set(bound_index, bound);
     } else {
         machine.env.push(bound);
@@ -4430,10 +4441,9 @@ fn pat_matches(inout machine: M, at: u64, value: Val) -> bool {
         let mut sub_at = add(body_at, 3);
         for i in 0..n {
             let field_sym = n32(machine.program.op(sub_at));
-            let field_pos = field_index(in machine, aggregate, field_sym);
-            if field_pos == NONE64 {
+            guard let Option::Some(field_pos) = field_index(in machine, aggregate, field_sym) else {
                 return false;
-            }
+            };
             if !pat_matches(
                 inout machine,
                 inc(sub_at),
@@ -4474,16 +4484,16 @@ fn pin_clear(inout machine.{pin_vals, pin_cells, pin_seg_starts, pin_seg_counts}
     machine.pin_seg_counts.clear();
 }
 
-// The newest recorded place of value `id`, or NONE64.
-fn pin_for(in machine: M, id: u32) -> u64 {
+// The newest recorded place of value `id`.
+fn pin_for(in machine: M, id: u32) -> Option[u64] {
     let mut index = machine.pin_vals.len();
     loop {
         if index == 0 {
-            return NONE64;
+            return Option::None;
         }
         index = index -% 1;
         if u32_at(in machine.pin_vals, index) == id {
-            return index;
+            return Option::Some(index);
         }
     }
 }
@@ -4518,8 +4528,8 @@ fn bind_pattern_part(inout machine: M, at: u64, cell: u64) {
         // when the path is as long) is reused, not stacked.
         let mut seg_start = machine.segs.len();
         let mut reuse = false;
-        if bound_index != NONE64 {
-            let old = en_at(in machine.env, bound_index);
+        if let Option::Some(index) = bound_index {
+            let old = en_at(in machine.env, index);
             if old.seg_count == count {
                 seg_start = old.seg_start;
                 reuse = true;
@@ -4533,8 +4543,8 @@ fn bind_pattern_part(inout machine: M, at: u64, cell: u64) {
             }
         }
         let bound = En { name, cell, seg_start, seg_count: count };
-        if bound_index != NONE64 {
-            let ok = machine.env.try_set(bound_index, bound);
+        if let Option::Some(index) = bound_index {
+            let ok = machine.env.try_set(index, bound);
         } else {
             machine.env.push(bound);
         }
@@ -4578,7 +4588,15 @@ fn pat_bind(inout machine: M, at: u64, value: Val) {
         let n = machine.program.op(add(body_at, 2));
         let mut sub_at = add(body_at, 3);
         for i in 0..n {
-            let field_pos = field_index(in machine, aggregate, n32(machine.program.op(sub_at)));
+            guard let Option::Some(field_pos) = field_index(
+                in machine,
+                aggregate,
+                n32(machine.program.op(sub_at)),
+            ) else {
+                // The pattern matched, so the value has every field it names.
+                fail(inout machine, "unknown IR field");
+                return;
+            };
             pat_bind(
                 inout machine,
                 inc(sub_at),
@@ -4649,7 +4667,15 @@ fn observe_bind(inout machine: M, at: u64, value: Val) {
         let n = machine.program.op(add(body_at, CONSTRUCTOR_COUNT_AT));
         let mut sub_at = add(body_at, CONSTRUCTOR_FIELDS_AT);
         for i in 0..n {
-            let field_pos = field_index(in machine, aggregate, n32(machine.program.op(sub_at)));
+            guard let Option::Some(field_pos) = field_index(
+                in machine,
+                aggregate,
+                n32(machine.program.op(sub_at)),
+            ) else {
+                // The pattern matched, so the value has every field it names.
+                fail(inout machine, "unknown IR field");
+                return;
+            };
             observe_bind(
                 inout machine,
                 inc(sub_at),
@@ -5671,8 +5697,8 @@ fn collect_args(inout machine: M, args_at: u64) -> u64 {
 }
 
 // The instruction in the running function that reads a place into `value_id`,
-// or NONE64.
-fn defining_read(in machine: M, value_id: u64) -> u64 {
+// when a read defines it.
+fn defining_read(in machine: M, value_id: u64) -> Option[u64] {
     let fn_row = machine.program.function(machine.frame.func_index);
     for block_index in 0..fn_row.bc {
         let block = machine.program.block(add(fn_row.b0, block_index));
@@ -5681,13 +5707,13 @@ fn defining_read(in machine: M, value_id: u64) -> u64 {
             let inst = machine.program.inst(inst_id);
             if w(inst.dest) == value_id {
                 if inst.op == Op::Read {
-                    return inst_id;
+                    return Option::Some(inst_id);
                 }
-                return NONE64;
+                return Option::None;
             }
         }
     }
-    NONE64
+    Option::None
 }
 
 // The place an `inout` argument lends when it is the element `s[i]` of a
@@ -5717,10 +5743,12 @@ fn element_place(
                 if machine.failed || index.tag > K_I32 {
                     return NONE64;
                 }
-                let read = defining_read(in machine, machine.program.op(inst.a));
-                if read == NONE64 {
+                guard let Option::Some(read) = defining_read(
+                    in machine,
+                    machine.program.op(inst.a),
+                ) else {
                     return NONE64;
-                }
+                };
                 let read_at = machine.program.inst(read).a;
                 root = inc(machine.program.op(read_at));
                 path = machine.program.op(inc(read_at));
@@ -5983,11 +6011,14 @@ fn atomic_call(inout machine: M, code: u64) {
         return;
     }
     let aggregate = agg(in machine, receiver);
-    let cell_index = field_index(in machine, aggregate, lookup(in machine, "cell"));
-    if cell_index == NONE64 {
+    guard let Option::Some(cell_index) = field_index(
+        in machine,
+        aggregate,
+        lookup(in machine, "cell"),
+    ) else {
         fail(inout machine, "atomic operation on a malformed Atomic cell");
         return;
-    }
+    };
     let cell = kid(in machine, add(aggregate.kid_start, cell_index));
     if cell.tag != T_SEQ {
         fail(inout machine, "atomic operation on a malformed Atomic cell");
@@ -6106,8 +6137,7 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             let root = u64_at(in machine.arg_roots, i);
             let mut found = false;
             if root != 0 {
-                let bound_index = binding(in machine, n32(root -% 1));
-                if bound_index != NONE64 {
+                if let Option::Some(bound_index) = binding(in machine, n32(root -% 1)) {
                     let env_entry = entry(in machine, bound_index);
                     let seg_start = machine.segs.len();
                     for j in 0..env_entry.seg_count {
@@ -6174,15 +6204,15 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
             let argument = site_word(in machine, add(row, 2));
             let mut vtable = argument;
             if how == DYN_FORWARD {
-                vtable = find_vtable(in machine, n32(argument));
-                if vtable == NONE64 {
+                guard let Option::Some(found) = find_vtable(in machine, n32(argument)) else {
                     decline(
                         inout machine,
                         "a forwarded dyn argument outside its object's activation",
                         NONE32,
                     );
                     return;
-                }
+                };
+                vtable = found;
             }
             let cell = machine.cells.len();
             machine.cells.push(Val { tag: T_VTAB, payload: vtable, sym: 0 });
@@ -6258,20 +6288,19 @@ fn invoke_with(inout machine: M, func_index: u64, cap_start: u64, cap_count: u64
 }
 
 // The vtable held by the `dyn` parameter keyed `key` in the current environment,
-// or NONE64 when it is not bound there.
-fn find_vtable(in machine: M, key: u32) -> u64 {
-    let bound_index = binding(in machine, key);
-    if bound_index == NONE64 {
-        return NONE64;
-    }
+// when it is bound there.
+fn find_vtable(in machine: M, key: u32) -> Option[u64] {
+    guard let Option::Some(bound_index) = binding(in machine, key) else {
+        return Option::None;
+    };
     let value = match machine.cells.try_get(entry(in machine, bound_index).cell) {
         Option::Some(found) => found,
         Option::None => undef(),
     };
     if value.tag == T_VTAB {
-        value.payload
+        Option::Some(value.payload)
     } else {
-        NONE64
+        Option::None
     }
 }
 
@@ -6310,11 +6339,13 @@ fn stub_call(inout machine: M, at: u64) {
         invoke(inout machine, u64_at(in machine.vtab_slots, add(inc(object_start), object_slot)));
         return;
     }
-    let vtable = find_vtable(in machine, n32(site_word(in machine, add(at, SC_KEY)) -% 1));
-    if vtable == NONE64 {
+    guard let Option::Some(vtable) = find_vtable(
+        in machine,
+        n32(site_word(in machine, add(at, SC_KEY)) -% 1),
+    ) else {
         decline(inout machine, "a vtable call outside its object's activation", NONE32);
         return;
-    }
+    };
     let start = u64_at(in machine.vtab_starts, vtable);
     let slot = site_word(in machine, add(at, SC_SLOT));
     if slot >= u64_at(in machine.vtab_slots, start) {
@@ -6480,14 +6511,14 @@ fn step(inout machine: M) {
     } else if op == Op::Read {
         let root = n32(machine.program.op(operand_at));
         let path = machine.program.op(inc(operand_at));
-        let bound_index = binding(in machine, root);
-        if path == 0 && bound_index == NONE64 && fn_index(in machine, root) != NONE64 {
+        let bound = binding(in machine, root);
+        if path == 0 && bound.is_none() && fn_index(in machine, root) != NONE64 {
             result = Val { tag: T_FN, payload: w(root), sym: 0 };
         } else {
-            if bound_index == NONE64 {
+            guard let Option::Some(bound_index) = bound else {
                 fail_sym(inout machine, "undefined IR place '", root, "'");
                 return;
-            }
+            };
             let env_entry = entry(in machine, bound_index);
             slot_path(inout machine, env_entry);
             let path_row = machine.program.path(path);
@@ -6515,8 +6546,7 @@ fn step(inout machine: M) {
                 fail(inout machine, "IR binding pattern mismatch");
                 return;
             }
-            let pin = pin_for(in machine, n32(machine.program.op(operand_at)));
-            if pin != NONE64 {
+            if let Option::Some(pin) = pin_for(in machine, n32(machine.program.op(operand_at))) {
                 bind_pattern_place(inout machine, inc(operand_at), pin);
                 pin_clear(inout machine);
             } else {
@@ -6543,11 +6573,10 @@ fn step(inout machine: M) {
             Option::Some(found) => found,
             Option::None => Wr { root: 0, seg_start: 0, seg_count: 0, code: 0, element: false },
         };
-        let bound_index = binding(in machine, write_row.root);
-        if bound_index == NONE64 {
+        guard let Option::Some(bound_index) = binding(in machine, write_row.root) else {
             fail(inout machine, "undefined IR assignment place");
             return;
-        }
+        };
         let env_entry = entry(in machine, bound_index);
         slot_path(inout machine, env_entry);
         for j in 0..write_row.seg_count {
@@ -6683,18 +6712,16 @@ fn step(inout machine: M) {
         let field_sym = n32(machine.program.op(inc(operand_at)));
         let aggregate = agg(in machine, value);
         if value.tag == T_DATA {
-            let j = field_index(in machine, aggregate, field_sym);
-            if j == NONE64 {
+            guard let Option::Some(j) = field_index(in machine, aggregate, field_sym) else {
                 fail(inout machine, "unknown IR field");
                 return;
-            }
+            };
             result = kid(in machine, add(aggregate.kid_start, j));
         } else if value.tag == T_TUPLE {
-            let j = index_of(in machine, field_sym);
-            if j == NONE64 {
+            guard let Option::Some(j) = index_of(in machine, field_sym) else {
                 fail(inout machine, "invalid IR tuple field");
                 return;
-            }
+            };
             if j >= aggregate.kid_count {
                 fail(inout machine, "IR tuple field out of bounds");
                 return;
@@ -7028,15 +7055,18 @@ fn resume(inout machine: M) -> bool {
         if value.tag == T_DATA {
             let aggregate = agg(in machine, value);
             if aggregate.ctor == machine.ok_sym || aggregate.ctor == machine.err_sym {
-                let payload_index = field_index(in machine, aggregate, machine.zero_sym);
-                if payload_index == NONE64 {
+                guard let Option::Some(payload_index) = field_index(
+                    in machine,
+                    aggregate,
+                    machine.zero_sym,
+                ) else {
                     if aggregate.ctor == machine.ok_sym {
                         fail(inout machine, "missing Ok payload");
                     } else {
                         fail(inout machine, "missing Err payload");
                     }
                     return true;
-                }
+                };
                 if aggregate.ctor == machine.ok_sym {
                     machine.ret_value = kid(in machine, add(aggregate.kid_start, payload_index));
                     return true;
@@ -7824,11 +7854,10 @@ fn write_receiver(inout machine: M, updated: Val) {
         fail(inout machine, "string update requires a place");
         return;
     }
-    let bound_index = binding(in machine, n32(root -% 1));
-    if bound_index == NONE64 {
+    guard let Option::Some(bound_index) = binding(in machine, n32(root -% 1)) else {
         fail(inout machine, "undefined string receiver place");
         return;
-    }
+    };
     let env_entry = entry(in machine, bound_index);
     slot_path(inout machine, env_entry);
     let path = u64_at(in machine.arg_paths, 0);
@@ -7859,11 +7888,10 @@ pub fn write_arg_place(inout machine: M, index: u64, updated: Val) {
         fail(inout machine, "swap and replace require places");
         return;
     }
-    let bound_index = binding(in machine, n32(root -% 1));
-    if bound_index == NONE64 {
+    guard let Option::Some(bound_index) = binding(in machine, n32(root -% 1)) else {
         fail(inout machine, "undefined swap or replace place");
         return;
-    }
+    };
     let env_entry = entry(in machine, bound_index);
     slot_path(inout machine, env_entry);
     let path = u64_at(in machine.arg_paths, index);
@@ -8207,8 +8235,7 @@ fn seq_op(inout machine: M, code: u64, inout oob: bool) -> Val {
                 {
                     let root = u64_at(in machine.arg_roots, 0);
                     if root != 0 {
-                        let bound_index = binding(in machine, n32(root -% 1));
-                        if bound_index != NONE64 {
+                        if let Option::Some(bound_index) = binding(in machine, n32(root -% 1)) {
                             let env_entry = entry(in machine, bound_index);
                             let seg_start = machine.arr_back_segs.len();
                             for j in 0..env_entry.seg_count {
@@ -8462,17 +8489,17 @@ fn clause_running(in machine: M, serial: u64) -> bool {
     false
 }
 
-// The stack index of the live handler with serial `serial`, or NONE64.
-fn live_handler(in machine: M, serial: u64) -> u64 {
+// The stack index of the live handler with serial `serial`.
+fn live_handler(in machine: M, serial: u64) -> Option[u64] {
     let mut i = machine.stack.len();
     loop {
         if i == 0 {
-            return NONE64;
+            return Option::None;
         }
         i = i -% 1;
         let frame = stack_at(in machine, i);
         if frame.kind == FR_HANDLER && frame.serial == serial {
-            return i;
+            return Option::Some(i);
         }
     }
 }
@@ -8480,13 +8507,13 @@ fn live_handler(in machine: M, serial: u64) -> u64 {
 // `capability` of instance key `key` (when not 0) or `$effect:<effect>` in
 // the evidence of the top of the stack: the innermost handler providing
 // it, where an evidence frame's entries come before the frames below it.
-// NONE64 when there is none; a handler an entry names that is no longer
+// None when there is none; a handler an entry names that is no longer
 // installed declines.
-fn find_handler(inout machine: M, key: u64, effect: u32) -> u64 {
+fn find_handler(inout machine: M, key: u64, effect: u32) -> Option[u64] {
     let mut i = machine.stack.len();
     loop {
         if i == 0 {
-            return NONE64;
+            return Option::None;
         }
         i = i -% 1;
         let frame = stack_at(in machine, i);
@@ -8497,14 +8524,14 @@ fn find_handler(inout machine: M, key: u64, effect: u32) -> u64 {
                 site_word(in machine, add(frame.func_index, HS_EFFECT)) == w(effect)
             };
             if provides {
-                return i;
+                return Option::Some(i);
             }
         } else if frame.kind == FR_EVIDENCE {
             for j in frame.block..add(frame.block, frame.ip) {
                 let ev = ev_at(in machine, j);
                 if ev_provides(in machine, ev, key, effect) {
                     let found = live_handler(in machine, ev.serial);
-                    if found == NONE64 {
+                    if found.is_none() {
                         decline(inout machine, "evidence of a handler no longer installed", NONE32);
                     }
                     return found;
@@ -8516,19 +8543,19 @@ fn find_handler(inout machine: M, key: u64, effect: u32) -> u64 {
 
 // `capability` of `$label:<label>` (`label` is the label + 1): the
 // innermost handler installed with that label, where an evidence frame's
-// whole-handler entries come before the frames below it. NONE64 when there
+// whole-handler entries come before the frames below it. None when there
 // is none.
-pub fn find_labelled(inout machine: M, label: u64) -> u64 {
+pub fn find_labelled(inout machine: M, label: u64) -> Option[u64] {
     let mut i = machine.stack.len();
     loop {
         if i == 0 {
-            return NONE64;
+            return Option::None;
         }
         i = i -% 1;
         let frame = stack_at(in machine, i);
         if frame.kind == FR_HANDLER {
             if site_word(in machine, add(frame.func_index, HS_LABEL)) == label {
-                return i;
+                return Option::Some(i);
             }
         } else if frame.kind == FR_EVIDENCE {
             for j in frame.block..add(frame.block, frame.ip) {
@@ -8538,7 +8565,7 @@ pub fn find_labelled(inout machine: M, label: u64) -> u64 {
                     || ev.label_alias == label
                 {
                     let found = live_handler(in machine, ev.serial);
-                    if found == NONE64 {
+                    if found.is_none() {
                         decline(inout machine, "evidence of a handler no longer installed", NONE32);
                     }
                     return found;
@@ -8686,18 +8713,18 @@ fn static_key(in machine: M, label: u32) -> u32 {
 }
 
 // `capability` of `$static:` key `key`: the innermost handler with it,
-// through evidence frames as `find_handler`. NONE64 when there is none.
-fn find_static(inout machine: M, key: u32) -> u64 {
+// through evidence frames as `find_handler`. None when there is none.
+fn find_static(inout machine: M, key: u32) -> Option[u64] {
     let mut i = machine.stack.len();
     loop {
         if i == 0 {
-            return NONE64;
+            return Option::None;
         }
         i = i -% 1;
         let frame = stack_at(in machine, i);
         if frame.kind == FR_HANDLER {
             if site_word(in machine, add(frame.func_index, HS_STATIC)) == w(key) {
-                return i;
+                return Option::Some(i);
             }
         } else if frame.kind == FR_EVIDENCE {
             for j in frame.block..add(frame.block, frame.ip) {
@@ -8706,7 +8733,7 @@ fn find_static(inout machine: M, key: u32) -> u64 {
                     || ev.alias == inc(w(key))
                 {
                     let found = live_handler(in machine, ev.serial);
-                    if found == NONE64 {
+                    if found.is_none() {
                         decline(inout machine, "evidence of a handler no longer installed", NONE32);
                     }
                     return found;
@@ -8741,7 +8768,7 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
             continue;
         }
         let bound = effect_node.label != 0 && bound_label(in machine, effect_node.label -% 1);
-        let mut found = NONE64;
+        let mut found: Option[u64] = Option::None;
         if bound {
             let key = static_key(in machine, effect_node.label -% 1);
             if key != NONE32 {
@@ -8750,7 +8777,7 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool) {
         } else if ambient && held_here(in machine, effect_node.name) {
             found = find_handler(inout machine, 0, effect_node.name);
         }
-        if found != NONE64 {
+        if let Option::Some(found) = found {
             let handler = stack_at(in machine, found);
             machine.evs.push(Ev {
                 serial: handler.serial,
@@ -8819,7 +8846,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
         }
         let label = effect_node.label -% 1;
         let scoped = bound_label(in machine, label);
-        let mut found = NONE64;
+        let mut found: Option[u64] = Option::None;
         if scoped {
             let key = static_key(in machine, label);
             if key != NONE32 {
@@ -8828,9 +8855,9 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
         } else {
             found = find_labelled(inout machine, w(effect_node.label));
         }
-        if found == NONE64 {
+        guard let Option::Some(found) = found else {
             continue;
-        }
+        };
         let handler = stack_at(in machine, found);
         let alias = slot_alias(in machine, info.name, i);
         let formal = formal_label(in machine, func_index, i);
@@ -9009,8 +9036,7 @@ fn push_held_evidence(inout machine: M, start: u64, count: u64) {
         if replaced {
             continue;
         }
-        let found = find_labelled(inout machine, ev.label_alias);
-        if found != NONE64 {
+        if let Option::Some(found) = find_labelled(inout machine, ev.label_alias) {
             let handler = stack_at(in machine, found);
             machine.evs.push(Ev {
                 serial: handler.serial,
@@ -9088,8 +9114,10 @@ fn make_closure(inout machine: M, inst_id: u64, inst: InstRow) {
         for j in 0..alias_count {
             let pair_at = add(inc(alias_at), j *% ALIAS_PAIR_WORDS);
             if n32(machine.program.op(pair_at)) == name {
-                let bound_index = binding(in machine, n32(machine.program.op(inc(pair_at))));
-                if bound_index != NONE64 {
+                if let Option::Some(bound_index) = binding(
+                    in machine,
+                    n32(machine.program.op(inc(pair_at))),
+                ) {
                     let env_entry = entry(in machine, bound_index);
                     slot_path(inout machine, env_entry);
                     let value = read_path(inout machine, env_entry.cell);

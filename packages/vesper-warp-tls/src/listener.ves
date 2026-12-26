@@ -4,7 +4,7 @@
 // move entries. Caller-owned connection state uses the same slot and epoch.
 use self::route::Route;
 use @vesper/warp::{HdrErr, Parsed, PktType, Sp, header_parse};
-use self::ids::{NO_ID, STRIDE, id};
+use self::ids::{STRIDE, id};
 use self::mux::NO_DEADLINE;
 use self::params::{MAX_CID_LEN, MIN_UDP_PAYLOAD};
 
@@ -13,6 +13,8 @@ const WORD_BYTES: u64 = 8;
 const BITS: u64 = 8;
 const PRIMARY_AND_ORIGINAL: u64 = 2;
 const MIN_ORIGINAL: u64 = 8;
+// The last live epoch: a slot released at it is never reused.
+const LAST_EPOCH: u64 = 18446744073709551615;
 
 pub copy struct ListenerSlot {
     index: u64,
@@ -62,8 +64,9 @@ pub struct Listener {
     schedule: Schedule,
 }
 
+// A slot that was never registered: live epochs are odd.
 fn empty_slot() -> ListenerSlot {
-    ListenerSlot { index: NO_ID, epoch: 0 }
+    ListenerSlot { index: 0, epoch: 0 }
 }
 
 fn empty_binding() -> Binding {
@@ -159,12 +162,19 @@ fn lower_bound(in t: Listener, item: Binding) -> u64 {
     lo
 }
 
-fn find(in t: Listener, item: Binding) -> Binding {
+fn find(in t: Listener, item: Binding) -> Option[Binding] {
     let i = lower_bound(in t, item);
     if i < t.used && equal(entry(in t, i), item) {
-        return entry(in t, i);
+        return Option::Some(entry(in t, i));
     }
-    empty_binding()
+    Option::None
+}
+
+fn bound(in t: Listener, item: Binding) -> bool {
+    match find(in t, item) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
 }
 
 fn insert(inout t: Listener, item: Binding) {
@@ -194,20 +204,17 @@ pub fn listener_register(
     if t.free == 0 || t.used +% needed > t.bindings.len() {
         Fail::raise(ListenerError::ListenerCapacity);
     }
-    let index = match t.vacant.try_get(t.free -% 1) {
-        Option::Some(i) => i,
-        Option::None => return Fail::raise(ListenerError::ListenerCapacity),
+    let Option::Some(index) = t.vacant.try_get(t.free -% 1) else {
+        return Fail::raise(ListenerError::ListenerCapacity);
     };
-    let epoch = match t.epochs.try_get(index) {
-        Option::Some(v) => v +% 1,
-        Option::None => return Fail::raise(ListenerError::ListenerCapacity),
+    let Option::Some(retired) = t.epochs.try_get(index) else {
+        return Fail::raise(ListenerError::ListenerCapacity);
     };
+    let epoch = retired +% 1;
     let owner = ListenerSlot { index, epoch };
     let primary = key(in local, owner, false);
     let secondary = key(in original, owner, true);
-    if find(in t, primary).owner.index != NO_ID
-        || (alias && find(in t, secondary).owner.index != NO_ID)
-    {
+    if bound(in t, primary) || (alias && bound(in t, secondary)) {
         Fail::raise(ListenerError::ListenerConflict);
     }
     t.free = t.free -% 1;
@@ -245,7 +252,7 @@ pub fn listener_release(inout t: Listener, owner: ListenerSlot) -> bool {
     cancel(inout t.schedule, owner.index);
     detach(inout t, owner);
     t.epochs.try_set(owner.index, owner.epoch +% 1);
-    if owner.epoch != NO_ID {
+    if owner.epoch != LAST_EPOCH {
         t.vacant.try_set(t.free, owner.index);
         t.free = t.free +% 1;
     }
@@ -272,14 +279,15 @@ pub fn listener_sync(inout t: Listener, owner: ListenerSlot, in route: Route)
     let mut fresh = ChunkSeq::new[Binding]();
     for i in 0..route.local.entries.len() {
         let item = id(in route.local, i);
-        if item.seq != NO_ID {
+        if item.seq != Option::None {
             let at = i *% STRIDE;
             let data = key(in route.local.storage[at..at +% item.len], owner, false);
-            let old = find(in t, data);
-            if old.owner.index != NO_ID && old.owner.index != owner.index {
-                Fail::raise(ListenerError::ListenerConflict);
+            if let Option::Some(old) = find(in t, data) {
+                if old.owner.index != owner.index {
+                    Fail::raise(ListenerError::ListenerConflict);
+                }
+                known = known || !old.initial_only;
             }
-            known = known || old.owner.index == owner.index && !old.initial_only;
             fresh.push(data);
         }
     }
@@ -337,10 +345,12 @@ pub fn listener_dispatch(in t: Listener, in datagram: Slice[u8]) -> Dispatch eff
     }
     let s = result.dcid;
     if s.len > 0 && s.len <= MAX_CID_LEN {
-        let binding = find(in t, key(in datagram[s.start..s.start +% s.len], empty_slot(), false));
-        if binding.len != 0 && (!binding.initial_only || original) {
-            result.action = DispatchAction::DeliverPacket;
-            result.owner = binding.owner;
+        let wanted = key(in datagram[s.start..s.start +% s.len], empty_slot(), false);
+        if let Option::Some(binding) = find(in t, wanted) {
+            if !binding.initial_only || original {
+                result.action = DispatchAction::DeliverPacket;
+                result.owner = binding.owner;
+            }
         }
     }
     result
@@ -366,7 +376,8 @@ copy struct Wake {
 
 struct Schedule {
     heap: ChunkSeq[Wake],
-    positions: ChunkSeq[u64],
+    // Where each slot's wake sits in the heap.
+    positions: ChunkSeq[Option[u64]],
     used: u64,
     order: u64,
     now: u64,
@@ -379,8 +390,8 @@ fn empty_wake() -> Wake {
 fn schedule_new(capacity: u64) -> Schedule {
     let mut heap = ChunkSeq::with_capacity[Wake](capacity);
     heap.resize(capacity, empty_wake());
-    let mut positions = ChunkSeq::with_capacity[u64](capacity);
-    positions.resize(capacity, NO_ID);
+    let mut positions = ChunkSeq::with_capacity[Option[u64]](capacity);
+    positions.resize(capacity, Option::None);
     Schedule { heap, positions, used: 0, order: 0, now: 0 }
 }
 
@@ -397,7 +408,7 @@ fn wake_at(in q: Schedule, at: u64) -> Wake {
 
 fn place(inout q.{heap, positions}: Schedule, at: u64, w: Wake) {
     q.heap.try_set(at, w);
-    q.positions.try_set(w.owner.index, at);
+    q.positions.try_set(w.owner.index, Option::Some(at));
 }
 
 // Restore the heap around a single empty position, moving the entire
@@ -438,11 +449,10 @@ fn restore(inout q: Schedule, index: u64, w: Wake) {
 }
 
 fn cancel(inout q: Schedule, index: u64) {
-    let at = q.positions.try_get(index).unwrap_or(NO_ID);
-    if at >= q.used {
+    let Option::Some(at) = q.positions.try_get(index).unwrap_or(Option::None) else {
         return;
-    }
-    q.positions.try_set(index, NO_ID);
+    };
+    q.positions.try_set(index, Option::None);
     q.used = q.used -% 1;
     if at < q.used {
         let last = wake_at(in q, q.used);
@@ -471,20 +481,24 @@ fn arm(inout q: Schedule, owner: ListenerSlot, deadline: u64, ready: bool) {
     } else {
         deadline
     };
-    let mut index = q.positions.try_get(owner.index).unwrap_or(NO_ID);
     let mut wake = Wake { owner, ready, deadline, at, order: q.order };
-    if index == NO_ID {
-        index = q.used;
-        q.used = q.used +% 1;
-    } else {
-        let old = wake_at(in q, index);
-        if old.at == at || (old.ready && ready) {
-            wake.at = old.at;
-            wake.order = old.order;
-            place(inout q, index, wake);
-            return;
-        }
-    }
+    let index = match q.positions.try_get(owner.index).unwrap_or(Option::None) {
+        Option::Some(queued) => {
+            let old = wake_at(in q, queued);
+            if old.at == at || (old.ready && ready) {
+                wake.at = old.at;
+                wake.order = old.order;
+                place(inout q, queued, wake);
+                return;
+            }
+            queued
+        },
+        Option::None => {
+            let end = q.used;
+            q.used = q.used +% 1;
+            end
+        },
+    };
     q.order = q.order +% 1;
     restore(inout q, index, wake);
 }

@@ -1873,21 +1873,21 @@ fn owned_value(in lc: Lc, in a: Ast, id: u64) -> bool {
 }
 
 // The lent loop element that `id` names a part of, through fields and
-// indexes, or NONE64.
-fn lent_binding(in lc: Lc, in a: Ast, id: u64) -> u64 {
+// indexes.
+fn lent_binding(in lc: Lc, in a: Ast, id: u64) -> Option[u64] {
     let mut cur = id;
     loop {
         let e = a.ex(cur);
         if e.kind == X_NAME {
             let i = find(in lc, n32(e.a));
             return if i != NONE64 && binding(in lc, i).lent {
-                i
+                Option::Some(i)
             } else {
-                NONE64
+                Option::None
             };
         }
         if e.kind != X_FIELD && e.kind != X_INDEX {
-            return NONE64;
+            return Option::None;
         }
         cur = e.a;
     }
@@ -1896,10 +1896,12 @@ fn lent_binding(in lc: Lc, in a: Ast, id: u64) -> u64 {
 // A part of a lent loop element taken by value: the sequence drops the
 // whole element, so a part that owns memory would be freed twice.
 fn check_lent_part(in c: Ctx, inout lc: Lc, in a: Ast, id: u64) {
-    let i = lent_binding(in lc, in a, id);
+    let Option::Some(i) = lent_binding(in lc, in a, id) else {
+        return;
+    };
     let e = a.ex(id);
     // An interval is a view, which owns nothing.
-    if i == NONE64 || (e.kind == X_INDEX && a.ex(e.b).kind == X_RANGE) {
+    if e.kind == X_INDEX && a.ex(e.b).kind == X_RANGE {
         return;
     }
     let ty = c.world.expr_type(e.s0, e.s1);
@@ -2067,16 +2069,16 @@ fn guard_access(in c.{types, names, world}: Ctx, inout lc: Lc, in a: Ast, id: u6
     }
 }
 
-fn live_continuation(in lc: Lc) -> u64 {
+fn live_continuation(in lc: Lc) -> Option[u64] {
     if lc.resume != NONE64 {
         for i in lc.resume..lc.env.len() {
             let b = binding(in lc, i);
             if b.continuation && b.state == Own::Live {
-                return i;
+                return Option::Some(i);
             }
         }
     }
-    NONE64
+    Option::None
 }
 
 // The operator `e` itself can fail once its operands have run.
@@ -2087,8 +2089,7 @@ fn check_operator_resume_abort(in c: Ctx, inout lc: Lc, e: Ex) {
 }
 
 fn check_resume_abort(inout lc: Lc, e: Ex) {
-    let live = live_continuation(in lc);
-    if live != NONE64 {
+    if let Option::Some(live) = live_continuation(in lc) {
         let mut resume = binding(in lc, live);
         resume.s0 = e.s0;
         resume.s1 = e.s1;
@@ -2159,9 +2160,9 @@ pub fn scope_declaration(in a: Ast, f: FnR) -> bool {
 
 // An unconditional final return has the same control flow as the tail
 // expression. Earlier returns and propagation still need a child frame.
-pub fn final_return(in a: Ast, block: Ex) -> u64 {
+pub fn final_return(in a: Ast, block: Ex) -> Option[u64] {
     if block.kind != X_BLOCK {
-        return NONE64;
+        return Option::None;
     }
     let mut tail = block.b;
     if tail == NONE64 && block.n > 0 {
@@ -2171,9 +2172,9 @@ pub fn final_return(in a: Ast, block: Ex) -> u64 {
         }
     }
     if tail != NONE64 && a.ex(tail).kind == X_RETURN && a.ex(tail).a != NONE64 {
-        return tail;
+        return Option::Some(tail);
     }
-    NONE64
+    Option::None
 }
 
 pub fn scope_blocks(inout a: Ast, in c: Ctx) {
@@ -2209,7 +2210,7 @@ pub fn scope_blocks(inout a: Ast, in c: Ctx) {
                 let access = a.ex(k);
                 if access.s0 >= child.s0
                     && access.s1 <= child.s1
-                    && k != tail
+                    && Option::Some(k) != tail
                     && (access.kind == X_RETURN || access.kind == X_TRY)
                 {
                     local_control = true;
@@ -2219,15 +2220,15 @@ pub fn scope_blocks(inout a: Ast, in c: Ctx) {
             if local_control {
                 break;
             }
-            if tail == NONE64 {
-                a.xs.push(literal.c);
-            } else {
+            if let Option::Some(tail) = tail {
                 if child.b == NONE64 {
                     child.n = child.n -% 1;
                 }
                 child.b = a.ex(tail).a;
                 a.xs.push(a.exs.len());
                 a.exs.push(child);
+            } else {
+                a.xs.push(literal.c);
             }
         }
         if a.xs.len() -% start == PULSE_ARMS {
@@ -2418,7 +2419,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
     }
     let e = a.ex(id);
     let k = e.kind;
-    if k == X_HANDLE && live_continuation(in lc) != NONE64 {
+    if k == X_HANDLE && live_continuation(in lc).is_some() {
         let handler = a.handler(e.a);
         if transparent_resumption_handler(inout c, inout lc, in a, id, handler) {
             // Its return clause forwards the body's value. Walk the body
@@ -2671,8 +2672,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         let before = snapshot(in lc, n);
         let mark = lc.cut_order.len();
         refine_slice_order(in c.names, inout lc, in a, a.ex(e.a), true);
-        let emptied = emptiness_test(in c.names, in a, e.a);
-        if emptied != NONE32 {
+        if let Option::Some(emptied) = emptiness_test(in c.names, in a, e.a) {
             set_fill(inout lc, emptied, FILL_EMPTY);
         }
         walk_flow(inout c, inout lc, in a, e.b, moving, carry);
@@ -2696,7 +2696,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         merge(inout lc, inout joined, then_dead, n);
     } else if k == X_MATCH {
         let owned = owned_value(in lc, in a, e.a);
-        let lent_value = lent_binding(in lc, in a, e.a) != NONE64;
+        let lent_value = lent_binding(in lc, in a, e.a).is_some();
         let value = a.ex(e.a);
         let value_ty = c.world.expr_type(value.s0, value.s1);
         let linear = generator_resource(in c, in lc, value_ty);
@@ -2778,8 +2778,10 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
             if lent_value {
                 lend_bindings(in c, inout lc, n);
             }
-            if popped != NONE32 && is_none_pattern(in c.names, in a, pat) {
-                set_fill(inout lc, popped, FILL_EMPTY);
+            if let Option::Some(popped) = popped {
+                if is_none_pattern(in c.names, in a, pat) {
+                    set_fill(inout lc, popped, FILL_EMPTY);
+                }
             }
             walk(inout c, inout lc, in a, body, moving);
             pop_to(inout lc, n);
@@ -3356,14 +3358,15 @@ fn stays_in_resume_argument(inout c: Ctx, in a: Ast, id: u64, resume: u64) -> bo
     }
     let mut kids = take_vector[u64](inout c.types.work.words);
     children(in a, e, inout kids);
+    let mut stays = true;
     for child in kids.as_slice() {
         if !stays_in_resume_argument(inout c, in a, child, resume) {
-            return_vector[u64](inout c.types.work.words, sink kids);
-            return false;
+            stays = false;
+            break;
         }
     }
     return_vector[u64](inout c.types.work.words, sink kids);
-    true
+    stays
 }
 
 fn has_named_stream_move(inout lc: Lc, in a: Ast, id: u64) -> bool {
@@ -3661,25 +3664,25 @@ fn fill_of(in lc: Lc, name: u32) -> u64 {
     }
 }
 
-// The receiver name of a method call `name.method(...)` of `call`, or NONE32.
-fn method_receiver(in names: Names, in a: Ast, call: Ex, in method: Str) -> u32 {
+// The receiver name of a method call `name.method(...)` of `call`.
+fn method_receiver(in names: Names, in a: Ast, call: Ex, in method: Str) -> Option[u32] {
     let callee = a.ex(call.a);
     if callee.kind != X_FIELD || !names.spells(n32(callee.b), in method.as_bytes()) {
-        return NONE32;
+        return Option::None;
     }
     let receiver = a.ex(callee.a);
     if receiver.kind == X_NAME {
-        n32(receiver.a)
+        Option::Some(n32(receiver.a))
     } else {
-        NONE32
+        Option::None
     }
 }
 
-// The `s` of a scrutinee `s.pop()`, or NONE32.
-fn popped_sequence(in names: Names, in a: Ast, id: u64) -> u32 {
+// The `s` of a scrutinee `s.pop()`.
+fn popped_sequence(in names: Names, in a: Ast, id: u64) -> Option[u32] {
     let e = a.ex(id);
     if e.kind != X_CALL || e.n != 0 {
-        return NONE32;
+        return Option::None;
     }
     method_receiver(in names, in a, e, in POP_OPERATION)
 }
@@ -3689,14 +3692,14 @@ fn is_none_pattern(in names: Names, in a: Ast, pid: u64) -> bool {
     p.kind == Pat::Constructor && p.n == 0 && names.spells(n32(p.a), in NONE_PATTERN.as_bytes())
 }
 
-// The `s` of a condition `s.is_empty()` or `s.len() == 0`, or NONE32.
-fn emptiness_test(in names: Names, in a: Ast, id: u64) -> u32 {
+// The `s` of a condition `s.is_empty()` or `s.len() == 0`.
+fn emptiness_test(in names: Names, in a: Ast, id: u64) -> Option[u32] {
     let e = a.ex(id);
     if e.kind == X_CALL && e.n == 0 {
         return method_receiver(in names, in a, e, in IS_EMPTY_OPERATION);
     }
     if e.kind != X_BINARY || !names.spells(n32(e.a), in EQUAL_OPERATOR.as_bytes()) {
-        return NONE32;
+        return Option::None;
     }
     let length = a.ex(e.b);
     let zero = a.ex(e.c);
@@ -3707,7 +3710,7 @@ fn emptiness_test(in names: Names, in a: Ast, id: u64) -> u32 {
         || zero.b != 0
         || zero.c != 0
     {
-        return NONE32;
+        return Option::None;
     }
     method_receiver(in names, in a, length, in LEN_OPERATION)
 }
@@ -3729,8 +3732,8 @@ fn grown_names(inout c: Ctx, in lc: Lc, in a: Ast, in nodes: ChunkSeq[u64]) -> C
         if node.kind == X_ASSIGN {
             push_lent_root(inout written, lent_written_root(in a, node.b));
         } else if node.kind == X_CALL
-            && method_receiver(in c.names, in a, node, in POP_OPERATION) == NONE32
-            && method_receiver(in c.names, in a, node, in TRY_GET_MUT_OPERATION) == NONE32
+            && method_receiver(in c.names, in a, node, in POP_OPERATION).is_none()
+            && method_receiver(in c.names, in a, node, in TRY_GET_MUT_OPERATION).is_none()
         {
             lent_call_written(inout c, in lc, in a, node, inout written);
         }
@@ -3745,15 +3748,16 @@ fn update_fills(inout c: Ctx, inout lc: Lc, in a: Ast, call: Ex) {
     // An element view (`try_get_mut`) leaves the count as it is.
     let viewed = method_receiver(in c.names, in a, call, in TRY_GET_MUT_OPERATION);
     for name in written {
-        if name != pushed && name != popped && name != viewed {
+        let kept = Option::Some(name);
+        if kept != pushed && kept != popped && kept != viewed {
             set_fill(inout lc, name, FILL_UNKNOWN);
         }
     }
-    if pushed != NONE32 {
+    if let Option::Some(pushed) = pushed {
         let fill = fill_pushed(fill_of(in lc, pushed));
         set_fill(inout lc, pushed, fill);
     }
-    if popped != NONE32 {
+    if let Option::Some(popped) = popped {
         let fill = fill_popped(fill_of(in lc, popped));
         set_fill(inout lc, popped, fill);
     }
@@ -4226,16 +4230,39 @@ fn track_capture(in c.{types, names, world}: Ctx, inout lc: Lc, source: Ex, ty: 
     }
 }
 
+// Whether field path `id` indexes a sequence or a slice, whose elements
+// are reached through a view. A fixed array's element is reached directly.
+// An unknown type counts, so that its loan is still checked.
+fn indexes_through_view(in c: Ctx, in a: Ast, id: u64) -> bool {
+    let mut cur = id;
+    loop {
+        let e = a.ex(cur);
+        if e.kind == X_INDEX {
+            let base = a.ex(e.a);
+            let ty = c.world.expr_type(base.s0, base.s1);
+            if ty == NONE32 || is_seq_type(in c, ty) || is_slice_type(in c, ty) {
+                return true;
+            }
+        } else if e.kind != X_FIELD {
+            return false;
+        }
+        cur = e.a;
+    }
+}
+
 // Check the implicit element views around a call separately from
 // ordinary argument loans. Two field paths through one sequence require
 // nested views even when their final fields or literal indices differ.
-fn reserve_element_path(in names: Names, inout lc: Lc, in a: Ast, id: u64, first: u64) {
+fn reserve_element_path(in c: Ctx, inout lc: Lc, in a: Ast, id: u64, first: u64) {
     let expr = a.ex(id);
-    if expr.kind != X_FIELD || place_root(in a, id) != NONE32 {
+    if expr.kind != X_FIELD
+        || place_root(in a, id) != NONE32
+        || !indexes_through_view(in c, in a, id)
+    {
         return;
     }
     let mut path = ChunkSeq::new[LoanStep]();
-    let root = argument_place(in names, inout lc, in a, id, inout path);
+    let root = argument_place(in c.names, inout lc, in a, id, inout path);
     let index = find(in lc, root);
     if index == NONE64 {
         return;
@@ -4252,18 +4279,18 @@ fn reserve_element_path(in names: Names, inout lc: Lc, in a: Ast, id: u64, first
     }
 }
 
-fn check_element_paths(in names: Names, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) {
+fn check_element_paths(in c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) {
     if lc.sequence_probe || e.n == 0 || (e.n == 1 && callee.kind != X_FIELD) {
         return;
     }
     let first = lc.loans.len();
     let steps = lc.loan_steps.len();
     if callee.kind == X_FIELD {
-        reserve_element_path(in names, inout lc, in a, callee.a, first);
+        reserve_element_path(in c, inout lc, in a, callee.a, first);
     }
     for j in 0..e.n {
         let value = a.x(inc(add(e.b, j *% PAIR_WORDS)));
-        reserve_element_path(in names, inout lc, in a, value, first);
+        reserve_element_path(in c, inout lc, in a, value, first);
     }
     lc.loans.truncate(first);
     lc.loan_steps.truncate(steps);
@@ -4271,7 +4298,7 @@ fn check_element_paths(in names: Names, inout lc: Lc, in a: Ast, e: Ex, callee: 
 
 fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_call: bool) {
     let callee = a.ex(e.a);
-    check_element_paths(in c.names, inout lc, in a, e, callee);
+    check_element_paths(in c, inout lc, in a, e, callee);
     // A child with an early exit stays a closure. Its loans still span
     // the other child even though scope_blocks could not inline it.
     if e.n == PULSE_ARMS
@@ -4423,7 +4450,7 @@ fn walk_call(inout c: Ctx, inout lc: Lc, in a: Ast, e: Ex, handled_generator_cal
             }
         }
     }
-    if live_continuation(in lc) != NONE64
+    if live_continuation(in lc).is_some()
         && !resumptive_call(inout c, inout lc, in a, e, callee, name, value_type, constructs)
         && !uninstantiated_callback(in c, in a, lc.func, value_type)
     {

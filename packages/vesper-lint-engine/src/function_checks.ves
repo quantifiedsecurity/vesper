@@ -1,0 +1,191 @@
+// The checks of L0633 that read one function as a whole: its parameters, its
+// length and the names it rebinds.
+use @vesper/ast::{Ast, EX_BLOCK, EX_NAME, ExprNode, FnNode, ParamNode};
+use @vesper/ast::{TYPE_NAMED, expr_at, list_at, list_len, none, pat_at, stmt_at, type_at};
+use @vesper/ast::generators::{PAT_BIND, STMT_LET};
+use @vesper/check-lower-input::lint_name_bytes;
+use @vesper/lint::checks::{CheckedRule, RestrictionCheck, check_id};
+
+use @vesper-std/arena::idx_from_raw;
+
+use self::idioms::{IdiomFinding, add_finding, expression_walk};
+
+// Clippy's default thresholds.
+const MAX_PARAMETERS: u64 = 7;
+const MAX_CODE_LINES: u64 = 100;
+const MAX_BOOL_PARAMETERS: u64 = 3;
+// Each binding is compared with the others, so a function with more is not read
+// for shadowing.
+const MAX_BINDINGS: u64 = 1024;
+const BOOL_TYPE: Str = "bool";
+const NEWLINE: u8 = 10;
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+const CARRIAGE_RETURN: u8 = 13;
+const SLASH: u8 = 47;
+
+// A name, where it is bound, the span that can see it, and its value.
+copy struct Bound {
+    name: u32,
+    at: u32,
+    from: u32,
+    to: u32,
+    value: u32,
+}
+
+pub fn function_checks(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let parameters = list_len(in ast, f.params);
+    if parameters > MAX_PARAMETERS {
+        report_function(inout r#out, RestrictionCheck::TooManyArguments, fi, f);
+    }
+    if bool_parameters(in ast, f) > MAX_BOOL_PARAMETERS {
+        report_function(inout r#out, RestrictionCheck::FnParamsExcessiveBools, fi, f);
+    }
+    let body = expr_at(in ast, f.body);
+    if code_lines(in bytes, widen_u64(body.start), widen_u64(body.end)) > MAX_CODE_LINES {
+        report_function(inout r#out, RestrictionCheck::TooManyLines, fi, f);
+    }
+    shadowed_names(in ast, f, fi, inout r#out);
+}
+
+fn parameter(in ast: Ast, f: FnNode, i: u64) -> Option[ParamNode] {
+    ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))
+}
+
+fn bool_parameters(in ast: Ast, f: FnNode) -> u64 {
+    let mut found: u64 = 0;
+    for i in 0..list_len(in ast, f.params) {
+        if let Option::Some(param) = parameter(in ast, f, i) {
+            let ty = type_at(in ast, param.ty);
+            if ty.kind == TYPE_NAMED
+                && lint_name_bytes(in ast, ty.a).as_slice().eq(in BOOL_TYPE.as_bytes())
+            {
+                found = found +% 1;
+            }
+        }
+    }
+    found
+}
+
+// The lines of a body that hold more than a comment or a brace's blank space.
+fn code_lines(in bytes: Slice[u8], start: u64, end: u64) -> u64 {
+    let mut lines: u64 = 0;
+    let mut blank = true;
+    for i in start..end {
+        let b = bytes.try_get(i).unwrap_or(NEWLINE);
+        if b == NEWLINE {
+            blank = true;
+        } else if blank && b != SPACE && b != TAB && b != CARRIAGE_RETURN {
+            blank = false;
+            let comment = b == SLASH && bytes.try_get(i +% 1) == Option::Some(SLASH);
+            if !comment {
+                lines = lines +% 1;
+            }
+        }
+    }
+    lines
+}
+
+fn bindings(in ast: Ast, f: FnNode) -> ChunkSeq[Bound] {
+    let mut bound = ChunkSeq::new[Bound]();
+    for i in 0..list_len(in ast, f.params) {
+        if let Option::Some(param) = parameter(in ast, f, i) {
+            bound.push(
+                Bound { name: param.name, at: f.start, from: f.start, to: f.end, value: none() },
+            );
+        }
+    }
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let block = expr_at(in ast, id);
+        if block.kind != EX_BLOCK {
+            continue;
+        }
+        for i in 0..list_len(in ast, block.a) {
+            let stmt = stmt_at(in ast, list_at(in ast, block.a, i));
+            if stmt.kind != STMT_LET {
+                continue;
+            }
+            let pattern = pat_at(in ast, stmt.pat);
+            if pattern.kind == PAT_BIND && pattern.start < pattern.end {
+                bound.push(
+                    Bound {
+                        name: pattern.a,
+                        at: pattern.start,
+                        from: block.start,
+                        to: block.end,
+                        value: stmt.value,
+                    },
+                );
+            }
+        }
+    }
+    bound
+}
+
+fn reads_name(in ast: Ast, e: ExprNode, in name: Slice[u8]) -> bool {
+    e.kind == EX_NAME && lint_name_bytes(in ast, e.a).as_slice().eq(in name)
+}
+
+fn mentions(in ast: Ast, value: u32, in name: Slice[u8]) -> bool {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(value);
+    while let Option::Some(id) = walk.next(in ast) {
+        if reads_name(in ast, expr_at(in ast, id), in name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn shadowed_names(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+    let bound = bindings(in ast, f);
+    if bound.len() > MAX_BINDINGS {
+        return;
+    }
+    for later in bound.as_slice() {
+        // Parameters stand at the function's start and shadow nothing.
+        if later.at == f.start {
+            continue;
+        }
+        let name = lint_name_bytes(in ast, later.name);
+        let mut shadows = false;
+        for earlier in bound.as_slice() {
+            if earlier.at < later.at
+                && earlier.from <= later.at
+                && later.at < earlier.to
+                && lint_name_bytes(in ast, earlier.name).as_slice().eq(in name.as_slice())
+            {
+                shadows = true;
+                break;
+            }
+        }
+        if !shadows {
+            continue;
+        }
+        let slot = if later.value == none() {
+            RestrictionCheck::ShadowUnrelated
+        } else if reads_name(in ast, expr_at(in ast, later.value), in name.as_slice()) {
+            RestrictionCheck::ShadowSame
+        } else if mentions(in ast, later.value, in name.as_slice()) {
+            RestrictionCheck::ShadowReuse
+        } else {
+            RestrictionCheck::ShadowUnrelated
+        };
+        let code = check_id(CheckedRule::Restriction, slot);
+        let end = later.at +% wrapping_u32(name.len());
+        add_finding(inout r#out, code, fi, widen_u64(later.at), widen_u64(end), 0);
+    }
+}
+
+fn report_function(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, f: FnNode) {
+    let code = check_id(CheckedRule::Restriction, slot);
+    add_finding(inout r#out, code, fi, widen_u64(f.start), widen_u64(f.end), 0);
+}

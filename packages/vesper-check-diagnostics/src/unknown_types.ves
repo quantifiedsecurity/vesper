@@ -25,6 +25,7 @@ use @vesper/ast::{
     FieldNode,
     FnNode,
     GenericNode,
+    ItemNode,
     ParamNode,
     ROW_VAR_EFFECT_NAME,
     StmtNode,
@@ -41,6 +42,7 @@ use @vesper/ast::{
     none,
 };
 use @vesper/check-collect::{name_is, name_text};
+use @vesper/check-collect::codes::I_FN;
 use @vesper/check-core-typing::exprs::{Ck, effect_decl, fn_index, is_capability_effect};
 use @vesper/check-core-typing::methods::is_str;
 use @vesper/check-core-typing::regions::region_declared;
@@ -57,6 +59,7 @@ use self::effects::{
     PROFILE_RVV1,
     PROFILE_SVE2,
 };
+use self::linear::FAIL_EFFECT;
 use self::scopes::{MASK_TYPE, SHAPE_ARGS, VECTOR_TYPE, type_uses_outside};
 
 const NONE32: u32 = 4294967295;
@@ -1299,4 +1302,220 @@ pub fn static_results_sound(in a: Ast, in ck: Ck) -> bool {
     }
     let results = str_results_except(in ck, in declared.as_slice());
     !results.unknown && results.rows.is_empty()
+}
+
+// A lower-case name no declaration has, written where a generic takes a type:
+// the parser reads it as a row variable. `start..end` is the declaration or
+// handler that writes it.
+pub copy struct RowAsType {
+    name: u32,
+    start: u64,
+    end: u64,
+}
+
+// Whether the type `t` is a row of one bare name that nothing declares.
+fn undeclared_row(in a: Ast, in ck: Ck, t: u32) -> u32 {
+    let n = type_at(in a, t);
+    if n.kind != TYPE_ROW {
+        return none();
+    }
+    let row = effects_at(in a, n.a);
+    if row.tail == none() || list_len(in a, row.instances) != 0 {
+        return none();
+    }
+    for i in 0..a.generics.len() {
+        if generic_at(in a, wrapping_u32(i)).name == row.tail {
+            return none();
+        }
+    }
+    let known = ck_name(in a, in ck, row.tail);
+    if known != NONE32 && ck.ctx.world.lookup(known) != NO_ADT {
+        return none();
+    }
+    row.tail
+}
+
+// The first undeclared row written as a type argument inside `t`, or none.
+fn row_in_type(in a: Ast, in ck: Ck, t: u32) -> u32 {
+    let n = type_at(in a, t);
+    if n.kind == TYPE_TUPLE {
+        for i in 0..list_len(in a, n.a) {
+            let found = row_in_type(in a, in ck, list_at(in a, n.a, i));
+            if found != none() {
+                return found;
+            }
+        }
+        return none();
+    }
+    if n.kind == TYPE_FUNCTION {
+        for i in 0..(list_len(in a, n.a) / FUNCTION_PARAM_WORDS) {
+            let at = (i *% FUNCTION_PARAM_WORDS) +% FUNCTION_PARAM_TYPE;
+            let found = row_in_type(in a, in ck, list_at(in a, n.a, at));
+            if found != none() {
+                return found;
+            }
+        }
+        return row_in_type(in a, in ck, n.b);
+    }
+    if n.kind != TYPE_NAMED {
+        return none();
+    }
+    let known = ck_name(in a, in ck, n.a);
+    let adt = if known == NONE32 {
+        NO_ADT
+    } else {
+        ck.ctx.world.lookup(known)
+    };
+    let args = list_len(in a, n.b);
+    for i in 0..args {
+        let arg = list_at(in a, n.b, i);
+        if type_at(in a, arg).kind == TYPE_ROW {
+            if adt == NO_ADT || ck.ctx.world.k.region_handle(known) {
+                continue;
+            }
+            let decl = ck.ctx.world.adt(adt);
+            if widen_u64(decl.gn) != args || ck.ctx.world.generic(widen_u64(decl.ga) +% i).row {
+                continue;
+            }
+            let found = undeclared_row(in a, in ck, arg);
+            if found != none() {
+                return found;
+            }
+            continue;
+        }
+        let found = row_in_type(in a, in ck, arg);
+        if found != none() {
+            return found;
+        }
+    }
+    none()
+}
+
+// Whether type argument `i` of the effect `name` is a type, not a row:
+// `Fail`'s error type and a declared effect's type generic.
+fn effect_takes_type(in a: Ast, name: u32, i: u64) -> bool {
+    if name_is(in a, name, FAIL_EFFECT) {
+        return true;
+    }
+    for d in 0..a.effect_decls.len() {
+        let decl = effect_decl_node(in a, d);
+        if decl.name == name && i < list_len(in a, decl.generics) {
+            return !generic_at(in a, list_at(in a, decl.generics, i)).row;
+        }
+    }
+    false
+}
+
+// For each function node, whether an item outside `Ast::m_items` declares it:
+// an isolated test parse drops the other `expect_error` functions from the
+// module but keeps their nodes.
+fn dropped_functions(in a: Ast) -> ChunkSeq[bool] {
+    let mut listed = ChunkSeq::new[bool]();
+    listed.resize(a.items.len(), false);
+    for id in a.m_items.as_slice() {
+        let set = listed.try_set(widen_u64(id), true);
+    }
+    let mut dropped = ChunkSeq::new[bool]();
+    dropped.resize(a.fns.len(), false);
+    for id in 0..a.items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](wrapping_u32(id)),
+            ItemNode { kind: 0, node: 0 },
+        );
+        if item.kind == I_FN && !listed.try_get(id).unwrap_or(false) {
+            let set = dropped.try_set(widen_u64(item.node), true);
+        }
+    }
+    dropped
+}
+
+fn in_a_dropped_function(in a: Ast, in dropped: Slice[bool], start: u32, end: u32) -> bool {
+    for i in 0..a.fns.len() {
+        if dropped.try_get(i).unwrap_or(false) {
+            let f = fn_node(in a, wrapping_u32(i));
+            if start >= f.start && end <= f.end {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The first name a signature, field, `let` annotation or handler head writes
+// as a type argument that names no type.
+pub fn row_as_type_argument(in a: Ast, in ck: Ck) -> Option[RowAsType] {
+    let dropped = dropped_functions(in a);
+    for h in 0..a.exprs.len() {
+        let handler = expr_at(in a, wrapping_u32(h));
+        if handler.kind != EX_HANDLE
+            || in_a_dropped_function(in a, in dropped.as_slice(), handler.start, handler.end)
+        {
+            continue;
+        }
+        let effect = effect_at(in a, handler.a);
+        for i in 0..list_len(in a, effect.args) {
+            let arg = list_at(in a, effect.args, i);
+            let found = if effect_takes_type(in a, effect.name, i) {
+                undeclared_row(in a, in ck, arg)
+            } else {
+                none()
+            };
+            if found != none() {
+                return Option::Some(RowAsType {
+                    name: found,
+                    start: widen_u64(handler.start),
+                    end: widen_u64(handler.end),
+                });
+            }
+        }
+    }
+    for i in 0..a.fns.len() {
+        if dropped.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let f = fn_node(in a, wrapping_u32(i));
+        let mut found = row_in_type(in a, in ck, f.result);
+        for p in 0..list_len(in a, f.params) {
+            if found != none() {
+                break;
+            }
+            let param = param_node(in a, list_at(in a, f.params, p));
+            found = row_in_type(in a, in ck, param.ty);
+        }
+        if found == none() {
+            let lets = annotated_lets(in a, f);
+            for l in 0..lets.len() {
+                let st = stmt_node(in a, lets.try_get(l).unwrap_or(0));
+                found = row_in_type(in a, in ck, st.ty);
+                if found != none() {
+                    break;
+                }
+            }
+        }
+        if found != none() {
+            return Option::Some(RowAsType {
+                name: found,
+                start: widen_u64(f.start),
+                end: widen_u64(f.end),
+            });
+        }
+    }
+    for i in 0..a.adts.len() {
+        let adt = adt_node(in a, i);
+        for v in 0..list_len(in a, adt.variants) {
+            let variant = variant_node(in a, list_at(in a, adt.variants, v));
+            for f in 0..list_len(in a, variant.fields) {
+                let field = field_node(in a, list_at(in a, variant.fields, f));
+                let found = row_in_type(in a, in ck, field.ty);
+                if found != none() {
+                    return Option::Some(RowAsType {
+                        name: found,
+                        start: widen_u64(adt.start),
+                        end: widen_u64(adt.end),
+                    });
+                }
+            }
+        }
+    }
+    Option::None
 }

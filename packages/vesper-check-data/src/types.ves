@@ -177,6 +177,12 @@ pub struct Types {
     unit: u32,
     infer: u32,
     empty_row: u32,
+    // The kind an unsuffixed literal takes, in place of `i64`, when nothing
+    // constrains it (NONE32 for `i64`), and the largest magnitudes of that
+    // kind's values and of its negative values.
+    literal_kind: u32,
+    literal_max: u64,
+    literal_min: u64,
 }
 
 pub fn zero_slots(n: u64) -> ChunkSeq[u32] {
@@ -213,6 +219,9 @@ pub fn types_sized(inout names: Names, type_slots: u64, row_slots: u64) -> Types
         unit: 0,
         infer: 0,
         empty_row: 0,
+        literal_kind: NONE32,
+        literal_max: 0,
+        literal_min: 0,
     };
     let no_items: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let no_effs: ChunkSeq[EffNode] = ChunkSeq::new[EffNode]();
@@ -435,6 +444,9 @@ impl Types {
             unit,
             infer,
             empty_row,
+            literal_kind,
+            literal_max,
+            literal_min,
         } = self;
         Types {
             work: work_vectors(),
@@ -458,6 +470,9 @@ impl Types {
             unit,
             infer,
             empty_row,
+            literal_kind,
+            literal_max,
+            literal_min,
         }
     }
 
@@ -515,7 +530,28 @@ impl Types {
             unit: self.unit,
             infer: self.infer,
             empty_row: self.empty_row,
+            literal_kind: self.literal_kind,
+            literal_max: self.literal_max,
+            literal_min: self.literal_min,
         }
+    }
+
+    // Literals that nothing constrains take `kind` when their magnitude is
+    // at most `max`, or `min` for a negative value.
+    pub fn set_literal_default(
+        inout self.{literal_kind, literal_max, literal_min},
+        kind: u32,
+        max: u64,
+        min: u64,
+    ) {
+        self.literal_kind = kind;
+        self.literal_max = max;
+        self.literal_min = min;
+    }
+
+    // Back to `i64`.
+    pub fn clear_literal_default(inout self.{literal_kind}) {
+        self.literal_kind = NONE32;
     }
 
     pub fn is_row_var_effect(in self, eff_name: u32) -> bool {
@@ -585,6 +621,11 @@ impl Types {
             Option::Some(eff) => eff,
             Option::None => EffNode { label: 0, name: 0, a: 0, n: 0 },
         }
+    }
+
+    // Argument `j` of the effect `eff` of a row.
+    pub fn effect_arg(in self, eff: EffNode, j: u64) -> u32 {
+        u32_at(in self.items, add(w(eff.a), j))
     }
 
     fn grow(inout self.{mask, slots, hashes}) {
@@ -1194,9 +1235,17 @@ pub fn debug_type(in types: Types, in names: Names, ty: u32, inout r#out: ChunkS
     let node = types.node(ty);
     match node.kind {
         0 => {
-            push_text(inout r#out, "IntLiteral(");
-            push_literal(inout r#out, node);
-            r#out.push(41);
+            // A later pass reads a literal type as `i64`, so under another
+            // default the literal is written as the kind it takes.
+            if types.literal_kind != NONE32 {
+                push_text(inout r#out, "Named(");
+                debug_name(in names, default_integer_name(in types, node), inout r#out);
+                push_text(inout r#out, ", [])");
+            } else {
+                push_text(inout r#out, "IntLiteral(");
+                push_literal(inout r#out, node);
+                r#out.push(41);
+            }
         }
         1 => {
             push_text(inout r#out, "Named(");
@@ -1847,9 +1896,23 @@ fn push_unique(
 // i128 past u64::MAX or below i64::MIN, u64 above i64::MAX, else i64.
 pub fn default_integer_name(in types: Types, node: TypeNode) -> u32 {
     let lo = wrapping_u64(node.lit);
-    if literal_hi(node) != 0 || (node.mode == 1 && lo > I64_MIN_MAGNITUDE) {
+    default_integer(in types, node.mode == 1, lo, literal_hi(node))
+}
+
+// `default_integer_name` of the value with sign `negative` and magnitude
+// `hi * 2^64 + lo`. A kind set by `Types::set_literal_default` comes first
+// when it holds the value.
+pub fn default_integer(in types: Types, negative: bool, lo: u64, hi: u64) -> u32 {
+    let bound = if negative {
+        types.literal_min
+    } else {
+        types.literal_max
+    };
+    if types.literal_kind != NONE32 && hi == 0 && lo <= bound {
+        types.literal_kind
+    } else if hi != 0 || (negative && lo > I64_MIN_MAGNITUDE) {
         types.s_i128
-    } else if node.mode == 0 && lo > I64_MAX_U64 {
+    } else if !negative && lo > I64_MAX_U64 {
         types.s_u64
     } else {
         types.s_i64

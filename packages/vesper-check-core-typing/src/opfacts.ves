@@ -487,7 +487,7 @@ fn kind_of_ty(in ck: Ck, ty: u32) -> K {
     }
     let node = ck.ctx.types.node(ty);
     if node.kind == TyKind::Lit {
-        return kind_of_sym(in ck, default_of(ck.ctx.world.k, lit_of(node)));
+        return kind_of_sym(in ck, default_of(in ck.ctx.types, lit_of(node)));
     }
     if node.kind != TyKind::Named || node.n != 0 {
         return no_kind();
@@ -819,15 +819,15 @@ fn saturating_fact(k: K, op: u32, lhs: V, rhs: V) -> OptV {
     some_v(if low { kind_min(k) } else { kind_max(k) })
 }
 
-pub fn function_body(in ck: Ck, sym: u32) -> u32 {
+pub fn function_body(in ck: Ck, sym: u32) -> Option[u32] {
     if w(sym) >= ck.facts.body_slots.len() {
-        return NONE32;
+        return Option::None;
     }
     let slot = u32_at(in ck.facts.body_slots, w(sym));
     if slot == 0 {
-        return NONE32;
+        return Option::None;
     }
-    u32_at(in ck.facts.body_ids, w(slot -% 1))
+    Option::Some(u32_at(in ck.facts.body_ids, w(slot -% 1)))
 }
 
 // The prefix of the conversions that keep their operand's value.
@@ -843,10 +843,9 @@ fn widens(in ck: Ck, e: Ex) -> bool {
 
 // The body of a module constant whose initializer is an integer literal.
 fn const_value(in ck: Ck, sym: u32) -> OptV {
-    let body = function_body(in ck, sym);
-    if body == NONE32 {
+    let Option::Some(body) = function_body(in ck, sym) else {
         return no_v();
-    }
+    };
     let mut e = ck.ex(body);
     for depth in 0..ck.exs.len() {
         if e.kind == E_BLOCK && e.n == 0 && e.x != NONE32 || widens(in ck, e) {
@@ -884,10 +883,9 @@ fn constant_name_value(in ck: Ck, sym: u32, depth: u64) -> OptV {
     if f == NONE32 || !ck.fsig(f).constant {
         return no_v();
     }
-    let body = function_body(in ck, sym);
-    if body == NONE32 {
+    let Option::Some(body) = function_body(in ck, sym) else {
         return no_v();
-    }
+    };
     constant_expr_value(in ck, body, depth)
 }
 
@@ -1233,8 +1231,10 @@ fn past_a_word(in ck: Ck, in fw: Fw, id: u32) -> bool {
         if f == NONE32 || !ck.fsig(f).constant {
             return false;
         }
-        let body = function_body(in ck, e.x);
-        return body != NONE32 && wide_literal(in ck, body);
+        return match function_body(in ck, e.x) {
+            Option::Some(body) => wide_literal(in ck, body),
+            Option::None => false,
+        };
     }
     wide_literal(in ck, id)
 }
@@ -2316,7 +2316,9 @@ fn ev_array_write(in ck: Ck, inout fw: Fw, e: Ex) {
     let base_ty = ty_of(in ck, e.x);
     let n = array_len(in ck, base_ty);
     let _i = ev(in ck, inout fw, index);
-    if !array_index_total(in ck, in fw, index, n) {
+    // A base that is no array is not written at all (E0300).
+    let writes = ck.ctx.types.kind(base_ty) == TyKind::Tuple;
+    if writes && !array_index_total(in ck, in fw, index, n) {
         primitive_failure(inout fw, e);
     }
     let k = kind_of_ty(in ck, array_element(in ck, base_ty));

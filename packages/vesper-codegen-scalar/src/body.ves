@@ -33,8 +33,8 @@
 // record size and, per callee instance, the caller instance that raises it
 // again. An explicit `Fail::raise` (`INST_RAISE`, #2657) of a one-word
 // error or an aggregate one carries the instance (or handler) that takes
-// it. A body with any other raise (checked compound writes, negations,
-// narrowing or shifts) stays on the Rust walk.
+// it. A checked `<<` or `>>` carries the raise of `ArithOverflow`. A body
+// with any other raise (a checked compound write) is refused.
 
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{Names, OUT_STORAGE, SHARED_NAME};
@@ -253,10 +253,16 @@ const INST_DISARM_TEMPS: u64 = 162;
 const PENDING_LIVE: u64 = 1;
 const PENDING_DEAD: u64 = 2;
 const PENDING_DROP: u64 = 4;
+// Added to a pending entry's value index when the value is dropped before the
+// slot's instruction rather than armed.
+const PENDING_ENTRY_DROP: u64 = 4294967296;
 
 // The pending temporaries of one function (`body_abort_temps`). Instruction
 // slots number the function's instructions block by block from `bases`.
 struct PendingTemps {
+    // Whether an instruction here can fail; only then are temporaries armed
+    // around anything but an early return.
+    fails: bool,
     bases: ChunkSeq[u64],
     // Per slot: its last entry plus one in `entries`, (value index, previous
     // entry) pairs.
@@ -273,10 +279,13 @@ struct PendingTemps {
     starts: ChunkSeq[u64],
     ends: ChunkSeq[u64],
     live: ChunkSeq[u64],
+    // The other blocks the walk from the definition entered.
+    reached: ChunkSeq[u64],
 }
 
 fn pending_temps() -> PendingTemps {
     PendingTemps {
+        fails: false,
         bases: ChunkSeq::new[u64](),
         heads: ChunkSeq::new[u64](),
         entries: ChunkSeq::new[u64](),
@@ -288,6 +297,7 @@ fn pending_temps() -> PendingTemps {
         starts: ChunkSeq::new[u64](),
         ends: ChunkSeq::new[u64](),
         live: ChunkSeq::new[u64](),
+        reached: ChunkSeq::new[u64](),
     }
 }
 
@@ -827,6 +837,8 @@ const EXIT_OWNER_AT: u64 = 1;
 const BOX_NEW_LABEL: Str = "BoxNew";
 // A vtable stub's name starts `vtable$` (`dyn_trait::VTABLE_STUB`).
 const VTABLE_STUB: Str = "vtable$";
+// What separates a stub's name from the `self` type in a method's name.
+const VTABLE_SEPARATOR: u8 = b'$';
 // `fnv1a64` (src/native.rs) and the `|` between the vtable key's types.
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
@@ -864,6 +876,9 @@ const CK_SUB: u64 = 2;
 const CK_MUL: u64 = 3;
 const CK_DIV: u64 = 4;
 const CK_REM: u64 = 5;
+// Shifts, which only a compound write names; the kind picks `>>`'s form.
+const CK_SHL: u64 = 6;
+const CK_SHR: u64 = 7;
 // Checked shifts and negation carry a Fail[ArithOverflow] raise descriptor.
 const INTEGER_CHECKED: u64 = 1;
 const SHIFT_WRAPPING: u64 = 2;
@@ -1012,6 +1027,17 @@ pub const INST_CLOSURE_CALL: u64 = 143;
 // `INST_INDIRECT`: the number of closures, the result's lane, then each
 // closure's `INST_CLOSURE_CALL` words.
 pub const INST_DISPATCH: u64 = 163;
+// A call of a vtable stub expanded for a method's handled effect (§7.3).
+pub const INST_DYN_DISPATCH: u64 = 175;
+// How `INST_DYN_DISPATCH` binds a method's `self`: the address of the boxed
+// value, a copy of it in fresh storage, or the loaded scalar.
+const SELF_ADDRESS: u64 = 0;
+const SELF_COPY: u64 = 1;
+const SELF_VALUE: u64 = 2;
+// `SELF_VALUE` of a method that takes `self` `sink`.
+const SELF_TAKEN: u64 = 3;
+// A scalar lent `inout` in the box, which the method writes to.
+const SELF_LENT: u64 = 4;
 // A call that passes a function value to a function compiled to take one as a
 // record's address (`value_taking`). The words are a count, then for each such
 // argument its position, its value, what it names (`RECORD_CLOSURE` with the literal's
@@ -1146,6 +1172,10 @@ pub const INST_READ_FIELD_COPY: u64 = 36;
 // A struct field of a parameter or local assigned (#2811, #2895): the
 // value stored at the field's address, a struct's words copied.
 pub const INST_WRITE_FIELD: u64 = 37;
+// A compound assignment of a scalar field of a parameter or local: the
+// local, `WOP_*`, the value's read kind, the field's kind and lane, the
+// statement's kind, the field offsets, then a `WOP_CHECKED` write's words.
+pub const INST_FIELD_OP: u64 = 176;
 // `INST_WRITE_FIELD`'s word saying whether the write first frees the
 // sequence handle the field held (`drop_replaced`).
 pub const WRITE_KEEP_OLD: u64 = 0;
@@ -1236,6 +1266,10 @@ const WOP_FADD: u64 = 11;
 const WOP_FSUB: u64 = 12;
 const WOP_FMUL: u64 = 13;
 const WOP_FDIV: u64 = 14;
+// A compound write that may raise, shifts, or divides 128 bits: `CK_*`, the
+// place's kind, a divisor raise and an overflow raise (each NO_RAISE or its
+// words) end the instruction.
+const WOP_CHECKED: u64 = 15;
 // Set on a float sub-operation or write operation planned in
 // `eff [ConstDenorm]` code: subnormal operands and results are zeros of the
 // same sign. emit/src/body.ves reads it.
@@ -1413,11 +1447,21 @@ const WBIN_SAT_MUL: u64 = 29;
 const WBIN_SHL_BY: u64 = 30;
 const WBIN_USHR_BY: u64 = 31;
 const WBIN_SSHR_BY: u64 = 32;
+// `<<` and `>>` by an amount that may be out of range: a raise descriptor
+// follows the instruction (`wide_shift_checked`).
+const WBIN_SHL_CHECKED: u64 = 33;
+const WBIN_USHR_CHECKED: u64 = 34;
+const WBIN_SSHR_CHECKED: u64 = 35;
 // The bits of a wide integer.
 const WIDE_BITS: u64 = 128;
 
 const PAT_LIT_HI_OFFSET: u64 = 5;
 
+// Added to the size of a vector in the read kind of an `in` argument that
+// names a local: the call takes a copy of it (@vesper/codegen-scalar-emit).
+pub const READ_VECTOR_COPY: u64 = 4294967296;
+// The bytes of one 128-bit chunk of a vector.
+const VECTOR_CHUNK_BYTES: u64 = 16;
 // A call's operands (place-ir `operands`): the callee, the argument count,
 // then each argument's pass, value, place root and place path.
 pub const CALL_ARGS: u64 = 2;
@@ -1444,6 +1488,10 @@ pub const ARG_PLACE: u64 = 2;
 // lent `inout` (#2653), or a struct handed on `sink`. Its value joins
 // `ops` as an `in` argument's does, then the size copied.
 pub const ARG_COPY: u64 = 3;
+// A fixed array element lent `inout` by an index that names no field
+// (`body_element_loan`): the index, the local, its path's field offsets
+// and the element's stride, whose address the callee takes.
+pub const ARG_ELEMENT: u64 = 4;
 
 // A `Bind` of the wildcard pattern binds no local.
 pub const NO_LOCAL: u64 = 18446744073709551615;
@@ -2567,25 +2615,257 @@ impl Gen {
             }
             kind = INST_DYN_BOX_NEW;
             extra.push(site);
-            extra.push(self.body_vtable_hash(inner, vty));
-            extra.push(self.body_debug_hash(vty));
-            let length_at = extra.len();
-            extra.push(0);
-            if type_needs_drop(inout self.ctx, vty) || contains_box(inout self.ctx, vty) {
-                // The helper owns the whole value, boxes included.
-                let owned = self.owned_boxes;
-                self.owned_boxes = true;
-                let mut tree_size: u64 = 0;
-                let built = self.body_fields_tree(vty, inout extra, inout tree_size);
-                self.owned_boxes = owned;
-                if !built {
-                    return false;
-                }
-                let length = extra.len() -% inc(length_at);
-                set(inout extra, length_at, length);
+            if !self.body_vtable_data(inner, vty, inout extra) {
+                return false;
             }
         }
         true
+    }
+
+    // What names and builds the vtable of self type `vty` behind `object`:
+    // the symbol's hash, the drop helper's, then the helper's drop tree after
+    // its length, 0 for a type that owns nothing.
+    fn body_vtable_data(inout self, object: u32, vty: u32, inout extra: ChunkSeq[u64]) -> bool {
+        extra.push(self.body_vtable_hash(object, vty));
+        extra.push(self.body_debug_hash(vty));
+        let length_at = extra.len();
+        extra.push(0);
+        if type_needs_drop(inout self.ctx, vty) || contains_box(inout self.ctx, vty) {
+            // The helper owns the whole value, boxes included.
+            let owned = self.owned_boxes;
+            self.owned_boxes = true;
+            let mut tree_size: u64 = 0;
+            let built = self.body_fields_tree(vty, inout extra, inout tree_size);
+            self.owned_boxes = owned;
+            if !built {
+                return false;
+            }
+            let length = extra.len() -% inc(length_at);
+            set(inout extra, length_at, length);
+        }
+        true
+    }
+
+    // Whether the instruction being planned is a stub call whose methods the
+    // body expands (`dyn_methods`).
+    fn body_dispatches(in self) -> bool {
+        !dyn_methods(in self.program, in self.ctx.names, in self.inline_by_name, self.site_inst)
+            .is_empty()
+    }
+
+    // The words of `INST_DYN_DISPATCH` after its header (§7.3): the call's
+    // slot, the local the receiver is read from again, the other arguments
+    // as `INST_INLINE_CALL` lends them, the result's lane, then for each
+    // method a record after its length: its call slot, how `self` binds,
+    // the value's store kind and size, the vtable a box holds for it
+    // (`body_vtable_data`), each parameter's name and its graph.
+    fn body_dyn_dispatch(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        call: u64,
+        inout builtin_calls: ChunkSeq[u64],
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let methods = dyn_methods(
+            in self.program,
+            in self.ctx.names,
+            in self.inline_by_name,
+            self.site_inst,
+        );
+        let n = self.program.op(inc(i.a));
+        let lane = self.body_lane(i.ty);
+        if n == 0
+            || self.nested_depth >= INLINE_CALL_DEPTH
+            || lane == LANE_PRODUCT
+            || !self.body_inline_type(i.ty)
+        {
+            return false;
+        }
+        let first = add(i.a, CALL_ARGS);
+        let pass = self.program.op(first);
+        if !self.body_operand(in h, inc(first), inout ops) {
+            return false;
+        }
+        let receiver = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
+        if !self.is_box(receiver) {
+            return false;
+        }
+        let object = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        if !self.body_is_object(object) {
+            return false;
+        }
+        extra.push(call);
+        builtin_calls.push(call);
+        // An `inout` receiver that names a whole local is read again at the
+        // call, as a call through the vtable reads it.
+        let root = self.program.op(add(first, CALL_ARG_ROOT_OFFSET));
+        let path = self.program.path(self.program.op(add(first, CALL_ARG_PATH_OFFSET)));
+        let mut reread = NONE64;
+        if root != 0 && path.n == 0 && pass == PASS_INOUT {
+            reread = self.body_local(in h, root -% 1);
+            if reread == NONE64 {
+                return false;
+            }
+        }
+        extra.push(reread);
+        extra.push(n -% 1);
+        for k in 1..n {
+            if !self.body_inout_arg(in h, i, k, inout ops, inout extra) {
+                return false;
+            }
+        }
+        extra.push(lane);
+        extra.push(methods.len());
+        let mut slot = self.handle_base;
+        for m in 0..methods.len() {
+            let fi = u64_at(in methods, m);
+            let f = self.program.function(fi);
+            let ch = self.body_header(f);
+            if !ch.plain
+                || n != ch.params.len()
+                || self.body_lane(ch.result) != lane
+                || u64_at(in ch.ppass, 0) != pass
+            {
+                return false;
+            }
+            for k in 1..n {
+                let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+                let param_ty = n32(u64_at(in ch.pty, k));
+                if !self.body_expanded_arg(
+                    in h,
+                    at,
+                    u64_at(in ch.ppass, k),
+                    param_ty,
+                    false,
+                    true,
+                    false,
+                ) {
+                    return false;
+                }
+            }
+            let self_ty = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, 0)));
+            let self_lane = self.body_lane(self_ty);
+            let size = self.body_product_size(self_ty);
+            let mut mode = SELF_ADDRESS;
+            let mut store: u64 = 0;
+            if self_lane == LANE_PRODUCT {
+                if size == 0 || size % WORD_BYTES != 0 {
+                    return false;
+                }
+                store = add(STORE_AGGREGATE, size);
+                if pass == PASS_SINK {
+                    mode = SELF_COPY;
+                }
+            } else {
+                store = self.body_kind(self_ty);
+                if self_lane != LANE_I64 || store == NONE64 {
+                    return false;
+                }
+                // A write through the loan stores a whole word, which
+                // only a word-sized value has room for.
+                if pass == PASS_INOUT && size != WORD_BYTES {
+                    return false;
+                }
+                mode = if pass == PASS_SINK {
+                    SELF_TAKEN
+                } else if pass == PASS_INOUT {
+                    SELF_LENT
+                } else {
+                    SELF_VALUE
+                };
+            }
+            let length_at = extra.len();
+            extra.push(0);
+            extra.push(slot);
+            builtin_calls.push(slot);
+            extra.push(mode);
+            extra.push(store);
+            extra.push(size);
+            if !self.body_vtable_data(object, self_ty, inout extra) {
+                return false;
+            }
+            for k in 0..n {
+                extra.push(u64_at(in ch.params, k));
+            }
+            // The method's graph binds no function values.
+            let mut env: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            let mut records = ChunkSeq::new[u64]();
+            let mut taken = ChunkSeq::new[u64]();
+            swap(inout env, inout self.fn_env);
+            swap(inout records, inout self.record_names);
+            swap(inout taken, inout self.taken_names);
+            let outer_scope = self.scope_fn;
+            let outer_base = self.scope_base;
+            self.scope_fn = fi;
+            self.scope_base = self.hstack.len();
+            let count = self.graph_call_count(fi);
+            let planned = self.body_nested(fi, inc(slot), in h, inout builtin_calls, inout extra);
+            self.scope_fn = outer_scope;
+            self.scope_base = outer_base;
+            swap(inout taken, inout self.taken_names);
+            swap(inout records, inout self.record_names);
+            swap(inout env, inout self.fn_env);
+            if !planned {
+                return false;
+            }
+            let length = extra.len() -% inc(length_at);
+            set(inout extra, length_at, length);
+            slot = add(inc(slot), count);
+        }
+        true
+    }
+
+    // Whether an argument at `at` of a call that expands its callee can bind
+    // the parameter of pass `param_pass` and type `param_ty`, other than a
+    // function value: the flags say what the callee is expanded for.
+    fn body_expanded_arg(
+        inout self,
+        in h: Header,
+        at: u64,
+        param_pass: u64,
+        param_ty: u32,
+        worker: bool,
+        handler_inline: bool,
+        fn_inline: bool,
+    ) -> bool {
+        let pass = self.program.op(at);
+        let param_def = default_type(inout self.ctx.types, param_ty);
+        // The data a worker loop or handled effect helper hands on stays
+        // in the caller's storage and is passed by address (#7144). A box is
+        // one word, lent or handed over as it is.
+        let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
+            && param_pass == pass
+            && (self.body_inline_type(param_ty)
+                || ((worker || handler_inline || fn_inline)
+                    && pass == PASS_IN
+                    && self.body_lane(param_ty) == LANE_PRODUCT)
+                || ((handler_inline || fn_inline)
+                    && pass == PASS_SINK
+                    && self.body_lane(param_def) == LANE_PRODUCT)
+                || ((handler_inline || fn_inline)
+                    && (self.is_shared(param_def) || self.body_is_sequence(param_def)))
+                || ((handler_inline || fn_inline) && self.body_is_box(param_def)));
+        let scalar_inout = pass == PASS_INOUT
+            && param_pass == PASS_INOUT
+            && self.inline_scalar_loan(in h, at, param_def);
+        let slice_inout = pass == PASS_INOUT
+            && param_pass == PASS_INOUT
+            && self.body_is_slice(param_def);
+        // The `inout` sequence of a callee expanded for its handler effects or
+        // its function parameter is the caller's local.
+        let sequence_inout = (handler_inline || fn_inline)
+            && pass == PASS_INOUT
+            && param_pass == PASS_INOUT
+            && self.body_is_sequence(param_def)
+            && self.inline_whole_local(in h, at);
+        let product_inout = (self.session_active || handler_inline || fn_inline)
+            && pass == PASS_INOUT
+            && param_pass == PASS_INOUT
+            && self.body_lane(param_def) == LANE_PRODUCT;
+        let slice_in = pass == PASS_IN && param_pass == PASS_IN && self.body_is_slice(param_def);
+        scalar_in || scalar_inout || slice_inout || sequence_inout || product_inout || slice_in
     }
 
     // Whether `t`, defaulted, is the object type `dyn T`.
@@ -2739,6 +3019,23 @@ impl Gen {
         } else {
             0
         }
+    }
+
+    // The read kind of the `in` argument of type `t` whose words start at
+    // `at`: its `body_kind`, or a copy for a vector that names a local. A
+    // local whose own storage is lent stays in memory for the whole function,
+    // so that every loop over it loads and stores it.
+    fn body_read_kind(inout self, at: u64, t: u32) -> u64 {
+        if t != NONE32 && self.program.op(add(at, CALL_ARG_ROOT_OFFSET)) != 0 {
+            let d = default_type(inout self.ctx.types, t);
+            if self.ctx.types.name(d) == self.ctx.world.k.vec {
+                let size = self.body_product_size(d);
+                if size != 0 && size % VECTOR_CHUNK_BYTES == 0 {
+                    return READ_VECTOR_COPY +% size;
+                }
+            }
+        }
+        self.body_kind(t)
     }
 
     fn body_expr_kind(inout self, s0: u64, s1: u64) -> u64 {
@@ -3120,39 +3417,6 @@ impl Gen {
             let param_pass = u64_at(in ch.ppass, k);
             let param_ty = n32(u64_at(in ch.pty, k));
             let param_def = default_type(inout self.ctx.types, param_ty);
-            // The data a worker loop or handled effect helper hands on stays
-            // in the caller's storage and is passed by address (#7144).
-            let scalar_in = (pass == PASS_IN || pass == PASS_SINK)
-                && param_pass == pass
-                && (self.body_inline_type(param_ty)
-                    || ((worker || handler_inline || fn_inline)
-                        && pass == PASS_IN
-                        && self.body_lane(param_ty) == LANE_PRODUCT)
-                    || ((handler_inline || fn_inline)
-                        && pass == PASS_SINK
-                        && self.body_lane(param_def) == LANE_PRODUCT)
-                    || ((handler_inline || fn_inline)
-                        && (self.is_shared(param_def) || self.body_is_sequence(param_def))));
-            let scalar_inout = pass == PASS_INOUT
-                && param_pass == PASS_INOUT
-                && self.inline_scalar_loan(in h, at, param_def);
-            let slice_inout = pass == PASS_INOUT
-                && param_pass == PASS_INOUT
-                && self.body_is_slice(param_def);
-            // The `inout` sequence of a callee expanded for its handler effects or
-            // its function parameter is the caller's local.
-            let sequence_inout = (handler_inline || fn_inline)
-                && pass == PASS_INOUT
-                && param_pass == PASS_INOUT
-                && self.body_is_sequence(param_def)
-                && self.inline_whole_local(in h, at);
-            let product_inout = (self.session_active || handler_inline || fn_inline)
-                && pass == PASS_INOUT
-                && param_pass == PASS_INOUT
-                && self.body_lane(param_def) == LANE_PRODUCT;
-            let slice_in = pass == PASS_IN
-                && param_pass == PASS_IN
-                && self.body_is_slice(param_def);
             // A function value taken `in` that the call names statically is
             // bound to its tag.
             let function_in = (pass == PASS_IN || pass == PASS_SINK)
@@ -3170,13 +3434,16 @@ impl Gen {
             if function_in {
                 has_function = true;
             }
-            if !scalar_in
-                && !scalar_inout
-                && !slice_inout
-                && !sequence_inout
-                && !product_inout
-                && !slice_in
-                && !function_in
+            if !function_in
+                && !self.body_expanded_arg(
+                    in h,
+                    at,
+                    param_pass,
+                    param_ty,
+                    worker,
+                    handler_inline,
+                    fn_inline,
+                )
             {
                 return false;
             }
@@ -4504,6 +4771,17 @@ impl Gen {
         self.program.op(add(i, 2))
     }
 
+    // A method of the vtable stub `stub`, as a function index, or `NONE64`
+    // for a program that boxes no type behind it.
+    fn body_dyn_method(in self, stub: u32) -> u64 {
+        let methods = stub_methods(in self.program, in self.ctx.names, stub);
+        if methods.is_empty() {
+            NONE64
+        } else {
+            u64_at(in methods, 0)
+        }
+    }
+
     // Callee summary (`plain`, `result`, `fails`) without reading `nv`/`nl`.
     fn body_callee_summary(inout self, f: FnRow, inout fails: ChunkSeq[u64]) -> (bool, u32) {
         let mut i = f.ha;
@@ -5035,17 +5313,37 @@ impl Gen {
                 return true;
             }
             if op == ops_s.shl || op == ops_s.shr {
-                // `Codegen::shift`: an amount the checker could not prove
-                // below the width is tested first, which stays with the walk.
-                if l1 != LANE_I64 || self.ctx.world.may_overflow(i.s0, i.s1) {
+                // The amount is an integer of any kind. One the checker could
+                // not prove below the width is tested first and raises
+                // `Fail[ArithOverflow]`.
+                if l1 != LANE_I64 && l1 != LANE_I128 {
                     return false;
                 }
+                let checked = self.ctx.world.may_overflow(i.s0, i.s1);
                 let amount = self.body_literal_amount(self.program.op(add(i.a, 2)));
-                let by = amount != NONE64 && amount != 0 && amount < WIDE_BITS;
+                let by = !checked
+                    && l1 == LANE_I64
+                    && amount != NONE64
+                    && amount != 0
+                    && amount < WIDE_BITS;
                 let wb = if op == ops_s.shl {
-                    if by { WBIN_SHL_BY } else { WBIN_SHL }
+                    if checked {
+                        WBIN_SHL_CHECKED
+                    } else if by {
+                        WBIN_SHL_BY
+                    } else {
+                        WBIN_SHL
+                    }
                 } else if unsigned {
-                    if by { WBIN_USHR_BY } else { WBIN_USHR }
+                    if checked {
+                        WBIN_USHR_CHECKED
+                    } else if by {
+                        WBIN_USHR_BY
+                    } else {
+                        WBIN_USHR
+                    }
+                } else if checked {
+                    WBIN_SSHR_CHECKED
                 } else if by {
                     WBIN_SSHR_BY
                 } else {
@@ -5056,6 +5354,9 @@ impl Gen {
                 extra.push(k0);
                 extra.push(k1);
                 extra.push(rk);
+                if checked {
+                    return self.body_raise(in h, ops_s.arith_overflow, 0, inout extra);
+                }
                 if by {
                     extra.push(amount);
                 }
@@ -5240,7 +5541,9 @@ impl Gen {
             extra.push(self.body_expr_kind(i.s0, i.s1));
             return true;
         }
-        if l0 != l1 {
+        // A one-word value shifts by a 128-bit amount too.
+        let wide_amount = l0 == LANE_I64 && l1 == LANE_I128 && (op == ops_s.shl || op == ops_s.shr);
+        if l0 != l1 && !wide_amount {
             return false;
         }
         if l0 == LANE_PRODUCT {
@@ -5251,7 +5554,7 @@ impl Gen {
             }
             return self.body_equal(t0, t1, op, inout kind, inout extra);
         }
-        if select_planned_binary(planned, l0, inout kind) {
+        if !wide_amount && select_planned_binary(planned, l0, inout kind) {
             return true;
         }
         if l0 == LANE_F32 || l0 == LANE_F64 {
@@ -6435,7 +6738,7 @@ impl Gen {
         inout extra: ChunkSeq[u64],
     ) -> bool {
         let assign = n32(self.program.op(inc(i.a)));
-        if assign != self.ops.assign || parts.is_empty() {
+        if parts.is_empty() {
             return false;
         }
         let k = self.body_local(in h, u64_at(in parts, 0));
@@ -6451,6 +6754,31 @@ impl Gen {
         let field_ty = self.body_field_offsets(local_ty, in parts[1..parts.len()], inout offs);
         if field_ty == NONE32 {
             return false;
+        }
+        if assign != self.ops.assign {
+            let val = default_type(inout self.ctx.types, n32(u64_at(in h.vty, u64_at(in ops, 0))));
+            let lane = self.body_lane(field_ty);
+            let temp = self.body_kind(val);
+            let stated = self.body_expr_kind(i.s0, i.s1);
+            if lane == LANE_PRODUCT || temp == NONE64 || stated == NONE64 {
+                return false;
+            }
+            let mut tail = self.take_words();
+            let wop = self.body_compound_op(in h, i, assign, field_ty, val, inout tail);
+            if wop != 0 {
+                kind = INST_FIELD_OP;
+                extra.push(k);
+                extra.push(wop);
+                extra.push(temp);
+                extra.push(self.body_kind(field_ty));
+                extra.push(lane);
+                extra.push(stated);
+                extra.push(offs.len());
+                extra.extend(in offs.as_slice());
+                extra.extend(in tail.as_slice());
+            }
+            self.recycle_words(sink tail);
+            return wop != 0;
         }
         // A place that owns something frees what it replaces first
         // (`drop_replaced`); a whole drop slot is freed by the write itself
@@ -6735,47 +7063,53 @@ impl Gen {
         }
         let local_ty = default_type(inout self.ctx.types, self.body_local_type(in h, k));
         let local_kind = self.body_kind(local_ty);
-        let wop = self.body_compound_op(i, assign, local_ty, val_ty);
-        if local_kind == NONE64 || wop == 0 {
-            return false;
+        let mut tail = self.take_words();
+        let wop = self.body_compound_op(in h, i, assign, local_ty, val_ty, inout tail);
+        if wop != 0 {
+            kind = INST_WRITE_OP;
+            extra.push(k);
+            extra.push(wop);
+            extra.push(temp);
+            extra.push(local_kind);
+            extra.push(stated);
+            extra.extend(in tail.as_slice());
         }
-        kind = INST_WRITE_OP;
-        extra.push(k);
-        extra.push(wop);
-        extra.push(temp);
-        extra.push(local_kind);
-        extra.push(stated);
-        true
+        self.recycle_words(sink tail);
+        wop != 0
     }
 
     // The `emit_write_op` code of compound assignment `i` (operator
-    // `assign`) of a `val_ty` value to a place of type `local_ty`, or 0 when
-    // the walk's checks (a partial divisor, a checked overflow) or the
-    // operator leave it to the walk.
+    // `assign`) of a `val_ty` value to a place of type `place_ty`, or 0 for
+    // an operator or type the plan does not cover. `WOP_CHECKED`'s own words
+    // go in `tail`.
     pub fn body_compound_op(
         inout self,
+        in h: Header,
         i: InstRow,
         assign: u32,
-        local_ty: u32,
+        place_ty: u32,
         val_ty: u32,
+        inout tail: ChunkSeq[u64],
     ) -> u64 {
         let ops_s = self.ops;
-        let local_lane = self.body_lane(local_ty);
-        let local_kind = self.body_kind(local_ty);
-        if local_lane == 0
-            || local_kind == NONE64
-            || self.body_lane(val_ty) != local_lane
-            || ((assign == ops_s.slash_eq || assign == ops_s.percent_eq)
-                && self.ctx.world.is_partial(i.s0, i.s1))
-        {
+        let lane = self.body_lane(place_ty);
+        if lane == 0 || self.body_kind(place_ty) == NONE64 {
             return 0;
         }
-        let ik = self.kind_of(local_ty);
-        if ik != 0 && self.ctx.world.may_overflow(i.s0, i.s1) {
+        let ik = self.kind_of(place_ty);
+        let val_lane = self.body_lane(val_ty);
+        let shift = assign == ops_s.shl_eq || assign == ops_s.shr_eq;
+        // A shift's amount is an integer of any kind.
+        let matched = if shift {
+            val_lane == LANE_I64 || val_lane == LANE_I128
+        } else {
+            val_lane == lane
+        };
+        if !matched {
             return 0;
         }
-        if local_lane == LANE_F32 || local_lane == LANE_F64 {
-            if assign == ops_s.plus_eq {
+        if lane == LANE_F32 || lane == LANE_F64 {
+            return if assign == ops_s.plus_eq {
                 self.float_op(WOP_FADD)
             } else if assign == ops_s.minus_eq {
                 self.float_op(WOP_FSUB)
@@ -6785,38 +7119,76 @@ impl Gen {
                 self.float_op(WOP_FDIV)
             } else {
                 0
-            }
-        } else if assign == ops_s.amp_eq {
-            WOP_BAND
-        } else if assign == ops_s.pipe_eq {
-            WOP_BOR
-        } else if assign == ops_s.caret_eq {
-            WOP_BXOR
-        } else if ik == 0 {
-            0
-        } else if assign == ops_s.plus_eq {
-            WOP_IADD
+            };
+        }
+        if assign == ops_s.amp_eq {
+            return WOP_BAND;
+        }
+        if assign == ops_s.pipe_eq {
+            return WOP_BOR;
+        }
+        if assign == ops_s.caret_eq {
+            return WOP_BXOR;
+        }
+        let op = if assign == ops_s.plus_eq {
+            CK_ADD
         } else if assign == ops_s.minus_eq {
-            WOP_ISUB
+            CK_SUB
         } else if assign == ops_s.star_eq {
-            WOP_IMUL
-        } else if kind_wide(ik) {
-            0
+            CK_MUL
         } else if assign == ops_s.slash_eq {
-            if kind_unsigned(ik) {
-                WOP_UDIV
-            } else {
-                WOP_SDIV
-            }
+            CK_DIV
         } else if assign == ops_s.percent_eq {
-            if kind_unsigned(ik) {
+            CK_REM
+        } else if assign == ops_s.shl_eq {
+            CK_SHL
+        } else if assign == ops_s.shr_eq {
+            CK_SHR
+        } else {
+            0
+        };
+        if ik == 0 || op == 0 {
+            return 0;
+        }
+        let division = op == CK_DIV || op == CK_REM;
+        let divisor = division && self.ctx.world.is_partial(i.s0, i.s1);
+        let overflow = self.ctx.world.may_overflow(i.s0, i.s1);
+        if !divisor && !overflow && !shift && !(division && kind_wide(ik)) {
+            return if op == CK_ADD {
+                WOP_IADD
+            } else if op == CK_SUB {
+                WOP_ISUB
+            } else if op == CK_MUL {
+                WOP_IMUL
+            } else if op == CK_DIV {
+                if kind_unsigned(ik) {
+                    WOP_UDIV
+                } else {
+                    WOP_SDIV
+                }
+            } else if kind_unsigned(ik) {
                 WOP_UREM
             } else {
                 WOP_SREM
+            };
+        }
+        tail.push(op);
+        tail.push(widen_u64(ik));
+        if divisor {
+            if !self.body_raise(in h, ops_s.runtime_error, ops_s.division_by_zero, inout tail) {
+                return 0;
             }
         } else {
-            0
+            tail.push(NO_RAISE);
         }
+        if overflow {
+            if !self.body_raise(in h, ops_s.arith_overflow, 0, inout tail) {
+                return 0;
+            }
+        } else {
+            tail.push(NO_RAISE);
+        }
+        WOP_CHECKED
     }
 
     // Whether `t`, defaulted, is the generated `Pinned[T]` (#5959):
@@ -8495,6 +8867,20 @@ impl Gen {
             if !self.body_resume(in h, i, inout ops, inout extra) {
                 return false;
             }
+        } else if i.op == Op::Call && self.body_dispatches() {
+            kind = INST_DYN_DISPATCH;
+            if kept != 0
+                || !self.body_dyn_dispatch(
+                    in h,
+                    i,
+                    call,
+                    inout builtin_calls,
+                    inout ops,
+                    inout extra,
+                )
+            {
+                return false;
+            }
         } else if i.op == Op::Call && self.inline_callee(n32(self.program.op(i.a))) != NONE64 {
             kind = INST_INLINE_CALL;
             let callee = self.inline_callee(n32(self.program.op(i.a)));
@@ -8597,7 +8983,7 @@ impl Gen {
                     if !self.body_operand(in h, inc(at), inout ops) {
                         return false;
                     }
-                    let read = self.body_kind(n32(u64_at(in h.vty, u64_at(in ops, k))));
+                    let read = self.body_read_kind(at, n32(u64_at(in h.vty, u64_at(in ops, k))));
                     if read == NONE64 {
                         return false;
                     }
@@ -8646,8 +9032,14 @@ impl Gen {
                     ops.truncate(before);
                     // Part 6b: a direct call (`Codegen::plain_call`); a
                     // `fail_only` callee's failures raised again (#2425).
+                    // A call through a vtable stub (#3987) has no graph of
+                    // its own: a method a slot holds has its effects.
+                    let dyn_stub = self.ctx.names
+                        .has_prefix(n32(self.program.op(i.a)), in VTABLE_STUB.as_bytes());
                     let callee = if h.fails.is_empty() && self.hstack.is_empty() {
                         NONE64
+                    } else if dyn_stub {
+                        self.body_dyn_method(n32(self.program.op(i.a)))
                     } else {
                         self.body_function(n32(self.program.op(i.a)))
                     };
@@ -8679,10 +9071,8 @@ impl Gen {
                     // receiver as the block, `inout` or not: the arguments
                     // are plain operands, and the scalar result's lane
                     // follows the size word.
-                    let dyn_stub = self.ctx.names
-                        .has_prefix(n32(self.program.op(i.a)), in VTABLE_STUB.as_bytes());
                     if dyn_stub
-                        && (kind != INST_CALL
+                        && ((kind != INST_CALL && kind != INST_FAIL_CALL)
                             || self.body_lane(i.ty) == LANE_PRODUCT
                             || self.body_kind(i.ty) != 0)
                     {
@@ -8726,7 +9116,13 @@ impl Gen {
                         if !self.body_operand(in h, inc(at), inout ops) {
                             return false;
                         }
-                        let read = self.body_kind(n32(u64_at(in h.vty, u64_at(in ops, k))));
+                        let arg_ty = n32(u64_at(in h.vty, u64_at(in ops, k)));
+                        // A vtable stub takes plain operands only.
+                        let read = if dyn_stub {
+                            self.body_kind(arg_ty)
+                        } else {
+                            self.body_read_kind(at, arg_ty)
+                        };
                         if read == NONE64 || (dyn_stub && read != 0) {
                             return false;
                         }
@@ -8881,6 +9277,7 @@ impl Gen {
                 && kind != INST_CLOSURE_CALL
                 && kind != INST_VALUE_CALL
                 && kind != INST_DISPATCH
+                && kind != INST_DYN_DISPATCH
                 && kind != INST_ATOMIC
                 && kind != INST_SHARED
                 && kind != INST_HOLE
@@ -11473,9 +11870,11 @@ impl Gen {
     }
 
     // The owned temporaries still pending at each instruction that can leave
-    // the function by a failure (#9106). A temporary is pending from its
-    // definition to its first use or drop; a `sink` move out of a drop slot
-    // defines one too.
+    // the function: by a failure, or by an early return (`Op::Exit`, a
+    // `return` or a `?`), and where a branch abandons one. A temporary is
+    // pending from its definition to the use that consumes it, or to its
+    // scheduled drop; a `sink` move out of a drop slot defines one too. One
+    // that holds a box is pending to its first use, and only for a failure.
     fn body_abort_temps(inout self, f: FnRow, in h: Header, inout found: PendingTemps) {
         for bi in 0..f.bc {
             let row = self.program.block(add(f.b0, bi));
@@ -11496,7 +11895,7 @@ impl Gen {
                     let value = self.program.op(add(inc(params), k));
                     let index = self.body_droppable(in h, value, inout tree);
                     if index != NONE64 && self.body_pending_value(in h, f, value, 0) {
-                        self.body_pending_uses(f, value, index, bi, 0, inout found);
+                        self.body_pend(in h, f, value, index, bi, 0, inout found);
                     }
                 }
             }
@@ -11506,11 +11905,58 @@ impl Gen {
                 let value = widen_u64(inst.dest);
                 let index = self.body_droppable(in h, value, inout tree);
                 if index != NONE64 && self.body_makes_owned(in h, f, x) {
-                    self.body_pending_uses(f, value, index, bi, inc(ii), inout found);
+                    self.body_pend(in h, f, value, index, bi, inc(ii), inout found);
                 }
             }
         }
         self.recycle_words(sink tree);
+    }
+
+    // Records where `value`, defined at instruction `def_at` of `def_block`,
+    // is pending. The box release schedule frees a value that holds a box, so
+    // that one is only armed for a failure.
+    fn body_pend(
+        inout self,
+        in h: Header,
+        f: FnRow,
+        value: u64,
+        index: u64,
+        def_block: u64,
+        def_at: u64,
+        inout found: PendingTemps,
+    ) {
+        let boxed = self.body_boxed_index(in h, index);
+        if boxed && !found.fails {
+            return;
+        }
+        self.body_pending_uses(f, value, index, !boxed, def_block, def_at, inout found);
+    }
+
+    // Whether the value at `index` holds a box.
+    fn body_boxed_index(inout self.{ctx}, in h: Header, index: u64) -> bool {
+        contains_box(inout self.ctx, n32(u64_at(in h.vty, index)))
+    }
+
+    // Whether graph `f` returns early somewhere (`Op::Exit`).
+    fn body_returns_early(in self, f: FnRow) -> bool {
+        for bi in 0..f.bc {
+            let row = self.program.block(add(f.b0, bi));
+            for ii in 0..row.ic {
+                if self.program.inst(add(row.i0, ii)).op == Op::Exit {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // Whether `value` is a temporary that `body_abort_temps` drops at a
+    // failure exit.
+    fn body_temp_pends(inout self, in h: Header, f: FnRow, value: u64) -> bool {
+        let mut tree = self.take_words();
+        let index = self.body_droppable(in h, value, inout tree);
+        self.recycle_words(sink tree);
+        index != NONE64 && self.body_pending_value(in h, f, value, 0)
     }
 
     // The value index of `value` when it owns memory the plan can drop, else
@@ -11649,6 +12095,7 @@ impl Gen {
         f: FnRow,
         value: u64,
         index: u64,
+        unboxed: bool,
         def_block: u64,
         def_at: u64,
         inout found.{
@@ -11656,9 +12103,11 @@ impl Gen {
             blocks,
             ends,
             entries,
+            fails,
             heads,
             live,
             marks,
+            reached,
             seen,
             starts,
             touched,
@@ -11666,6 +12115,8 @@ impl Gen {
         }: PendingTemps,
     ) {
         found.clear_marks();
+        // A value with a drop scheduled is only borrowed by its other uses.
+        let mut scheduled = false;
         for k in 0..self.temps.len() / TEMP_WORDS {
             let at = k *% TEMP_WORDS;
             if u64_at(in self.temps, add(at, 2)) == index {
@@ -11676,6 +12127,7 @@ impl Gen {
                     return;
                 }
                 found.mark(add(u64_at(in found.bases, bi), ii), PENDING_DROP);
+                scheduled = unboxed;
             }
         }
         // Pending: every path from the definition to its first use or drop.
@@ -11704,12 +12156,17 @@ impl Gen {
                 let slot = add(u64_at(in found.bases, bi), ii);
                 let inst = self.program.inst(add(row.i0, ii));
                 let dropped = (u64_at(in found.marks, slot) & PENDING_DROP) != 0;
-                let used = self.body_reads_value(inst.a, inst.n, value);
+                let used = !scheduled && self.body_reads_value(inst.a, inst.n, value);
                 // A temporary lent to an instruction that drops it
                 // afterwards is still owned while that instruction runs.
                 if dropped || !used {
                     let op = inst.op;
-                    if op != Op::Const && op != Op::Unit && op != Op::Bind && op != Op::Tuple {
+                    let leaves = if found.fails {
+                        op != Op::Const && op != Op::Unit && op != Op::Bind && op != Op::Tuple
+                    } else {
+                        op == Op::Exit
+                    };
+                    if leaves {
                         found.live.push(slot);
                         found.mark(slot, PENDING_LIVE);
                     }
@@ -11724,16 +12181,27 @@ impl Gen {
             if stopped || around {
                 continue;
             }
-            if self.body_reads_value(row.ta, row.tn, value) {
+            if !scheduled && self.body_reads_value(row.ta, row.tn, value) {
                 found.ends.push(bi);
                 found.ends.push(row.ic);
                 continue;
             }
             self.body_queue_successors(row.ta, row.tn, inout found);
         }
+        // Whether some branch from the definition might abandon the value.
+        let branches = unboxed && found.blocks.len() > 1;
         // A value nothing uses is dropped, or discarded, where it is made.
-        if found.live.is_empty() || self.body_operand_uses(f, value) == 0 {
+        if (found.live.is_empty() && !branches) || self.body_operand_uses(f, value) == 0 {
             return;
+        }
+        found.reached.clear();
+        if branches {
+            for k in 1..found.blocks.len() {
+                let bi = u64_at(in found.blocks, k);
+                if bi != def_block {
+                    found.reached.push(bi);
+                }
+            }
         }
         // A use or drop on any path to an instruction excludes it: the value
         // may no longer be there.
@@ -11766,11 +12234,148 @@ impl Gen {
                 self.body_queue_successors(row.ta, row.tn, inout found);
             }
         }
+        // Where the value is still owned on a branch that never uses it, as
+        // on an inlined callee's early `return`, it is dropped as that
+        // branch starts.
+        for k in 0..found.reached.len() {
+            let bi = u64_at(in found.reached, k);
+            if self.body_dies_at(f, bi, def_block, inout found) {
+                found.add(u64_at(in found.bases, bi), add(index, PENDING_ENTRY_DROP));
+                self.body_bury(f, bi, def_block, inout found);
+            }
+        }
         for k in 0..found.live.len() {
             let slot = u64_at(in found.live, k);
             if (u64_at(in found.marks, slot) & PENDING_DEAD) == 0 {
                 found.add(slot, index);
             }
+        }
+    }
+
+    // Whether block `bi` is where a value defined in `def_block` is
+    // abandoned: the value reaches it unused on every path, no path from it
+    // uses the value, and each block entering it still can.
+    fn body_dies_at(
+        in self,
+        f: FnRow,
+        bi: u64,
+        def_block: u64,
+        inout found.{bases, blocks, ends, marks, reached, seen, starts, walk}: PendingTemps,
+    ) -> bool {
+        let row = self.program.block(add(f.b0, bi));
+        if row.ic == 0 || (u64_at(in found.marks, u64_at(in found.bases, bi)) & PENDING_DEAD) != 0 {
+            return false;
+        }
+        // A failure or an early return here frees what is pending itself.
+        for ii in 0..row.ic {
+            if self.body_never(self.program.inst(add(row.i0, ii)).ty) {
+                return false;
+            }
+        }
+        if self.body_reaches_end(f, bi, def_block, inout found) {
+            return false;
+        }
+        for p in 0..f.bc {
+            if p == def_block || !self.body_enters(f, p, bi) {
+                continue;
+            }
+            if !word_in(in found.reached, p)
+                || !self.body_reaches_end(f, p, def_block, inout found)
+            {
+                return false;
+            }
+        }
+        // The definition dominates the block.
+        if def_block == 0 {
+            return true;
+        }
+        found.start_walk();
+        set(inout found.seen, def_block, found.walk);
+        set(inout found.seen, 0, found.walk);
+        found.queue(0, 0);
+        let mut next: u64 = 0;
+        loop {
+            if next >= found.blocks.len() {
+                break;
+            }
+            let at = u64_at(in found.blocks, next);
+            next = inc(next);
+            if at == bi {
+                return false;
+            }
+            let from = self.program.block(add(f.b0, at));
+            self.body_queue_successors(from.ta, from.tn, inout found);
+        }
+        true
+    }
+
+    // Whether block `from` ends by entering block `to`.
+    fn body_enters(in self, f: FnRow, from: u64, to: u64) -> bool {
+        let row = self.program.block(add(f.b0, from));
+        for k in 0..row.tn {
+            let at = add(row.ta, k);
+            if self.program.tag(at) == Tag::Block && self.program.op(at) == to {
+                return true;
+            }
+        }
+        false
+    }
+
+    // Whether a path from block `from`, short of defining the value again,
+    // reaches a use or drop of it.
+    fn body_reaches_end(
+        in self,
+        f: FnRow,
+        from: u64,
+        def_block: u64,
+        inout found.{blocks, ends, seen, starts, walk}: PendingTemps,
+    ) -> bool {
+        found.start_walk();
+        set(inout found.seen, def_block, found.walk);
+        set(inout found.seen, from, found.walk);
+        found.queue(from, 0);
+        let mut next: u64 = 0;
+        loop {
+            if next >= found.blocks.len() {
+                break;
+            }
+            let at = u64_at(in found.blocks, next);
+            next = inc(next);
+            for k in 0..found.ends.len() / 2 {
+                if u64_at(in found.ends, k *% 2) == at {
+                    return true;
+                }
+            }
+            let row = self.program.block(add(f.b0, at));
+            self.body_queue_successors(row.ta, row.tn, inout found);
+        }
+        false
+    }
+
+    // Marks every instruction from block `from` on as past the value.
+    fn body_bury(
+        in self,
+        f: FnRow,
+        from: u64,
+        def_block: u64,
+        inout found.{bases, blocks, marks, seen, starts, touched, walk}: PendingTemps,
+    ) {
+        found.start_walk();
+        set(inout found.seen, def_block, found.walk);
+        set(inout found.seen, from, found.walk);
+        found.queue(from, 0);
+        let mut next: u64 = 0;
+        loop {
+            if next >= found.blocks.len() {
+                break;
+            }
+            let at = u64_at(in found.blocks, next);
+            next = inc(next);
+            let row = self.program.block(add(f.b0, at));
+            for ii in 0..row.ic {
+                found.mark(add(u64_at(in found.bases, at), ii), PENDING_DEAD);
+            }
+            self.body_queue_successors(row.ta, row.tn, inout found);
         }
     }
 
@@ -13667,7 +14272,8 @@ impl Gen {
     // The arguments of a direct call with `inout` scalar locals (#2563),
     // after the argument count: `[ARG_IN, kind]` for an `in` argument
     // (whose value joins `ops`), `[ARG_INOUT, local, lane]` for a local
-    // lent `inout` (`Codegen::address`, restored after the call).
+    // lent `inout` (`Codegen::address`, restored after the call), or one of
+    // the other `ARG_*` forms.
     fn body_inout_args(
         inout self,
         in h: Header,
@@ -13678,88 +14284,171 @@ impl Gen {
     ) -> bool {
         extra.push(n);
         for k in 0..n {
-            let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
-            let pass = self.program.op(at);
-            // A scalar handed on `sink` (#2962) is an operand, as an `in`
-            // one is.
-            if pass == PASS_IN || pass == PASS_SINK {
-                if !self.body_operand(in h, inc(at), inout ops) {
-                    return false;
-                }
-                let arg_ty = n32(u64_at(in h.vty, u64_at(in ops, ops.len() -% 1)));
-                // A struct handed on `sink` is passed from a copy in fresh
-                // storage, as `call_function_into` reads the argument's
-                // `ir_temp` (`expr`).
-                if pass == PASS_SINK && self.body_lane(arg_ty) == LANE_PRODUCT {
-                    let copied = self.body_product_size(arg_ty);
-                    if copied == 0 || copied % WORD_BYTES != 0 {
-                        return false;
-                    }
-                    extra.push(ARG_COPY);
-                    extra.push(copied);
-                    continue;
-                }
-                let read = self.body_kind(arg_ty);
-                if read == NONE64 {
-                    return false;
-                }
-                extra.push(ARG_IN);
-                extra.push(read);
-            } else if pass == PASS_INOUT {
-                let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
-                let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
-                if root == 0 {
-                    if !self.body_operand(in h, inc(at), inout ops) {
-                        return false;
-                    }
-                    let view = n32(u64_at(in h.vty, u64_at(in ops, ops.len() -% 1)));
-                    let view_ty = default_type(inout self.ctx.types, view);
-                    let copied = self.body_product_size(view_ty);
-                    if !self.body_is_slice(view_ty) || copied == 0 || copied % WORD_BYTES != 0 {
-                        return false;
-                    }
-                    extra.push(ARG_COPY);
-                    extra.push(copied);
-                    continue;
-                }
-                let l = self.body_local(in h, root -% 1);
-                if l == NONE64 {
-                    return false;
-                }
-                let local_ty = self.body_local_type(in h, l);
-                let lane = self.body_lane(local_ty);
-                if lane == LANE_PRODUCT {
-                    // A struct or slice place lent its address (#2829):
-                    // `Codegen::address` of the place again.
-                    let path_id = self.program.op(add(at, CALL_ARG_PATH_OFFSET));
-                    // A slice view passes a fresh copy of its header
-                    // (`call_function_into`'s `expr` of the local).
-                    let copied = if self.body_is_slice(local_ty) {
-                        self.body_product_size(local_ty)
-                    } else {
-                        0
-                    };
-                    if self.body_is_slice(local_ty) && (path.n != 0 || copied % WORD_BYTES != 0) {
-                        return false;
-                    }
-                    extra.push(ARG_PLACE);
-                    extra.push(l);
-                    extra.push(copied);
-                    if !self.body_path_offsets(local_ty, path_id, inout extra) {
-                        return false;
-                    }
-                    continue;
-                }
-                if path.n != 0 || lane == 0 {
-                    return false;
-                }
-                extra.push(ARG_INOUT);
-                extra.push(l);
-                extra.push(lane);
-            } else {
+            if !self.body_inout_arg(in h, i, k, inout ops, inout extra) {
                 return false;
             }
         }
+        true
+    }
+
+    // Argument `k` of a call as it lends it: its tag and words.
+    fn body_inout_arg(
+        inout self,
+        in h: Header,
+        i: InstRow,
+        k: u64,
+        inout ops: ChunkSeq[u64],
+        inout extra: ChunkSeq[u64],
+    ) -> bool {
+        let at = add(add(i.a, CALL_ARGS), k *% CALL_ARG_WORDS);
+        let pass = self.program.op(at);
+        // A scalar handed on `sink` (#2962) is an operand, as an `in`
+        // one is.
+        if pass == PASS_IN || pass == PASS_SINK {
+            if !self.body_operand(in h, inc(at), inout ops) {
+                return false;
+            }
+            let arg_ty = n32(u64_at(in h.vty, u64_at(in ops, ops.len() -% 1)));
+            // A struct handed on `sink` is passed from a copy in fresh
+            // storage, as `call_function_into` reads the argument's
+            // `ir_temp` (`expr`).
+            if pass == PASS_SINK && self.body_lane(arg_ty) == LANE_PRODUCT {
+                let copied = self.body_product_size(arg_ty);
+                if copied == 0 || copied % WORD_BYTES != 0 {
+                    return false;
+                }
+                extra.push(ARG_COPY);
+                extra.push(copied);
+                return true;
+            }
+            let read = self.body_read_kind(at, arg_ty);
+            if read == NONE64 {
+                return false;
+            }
+            extra.push(ARG_IN);
+            extra.push(read);
+        } else if pass == PASS_INOUT {
+            let root = self.program.op(add(at, CALL_ARG_ROOT_OFFSET));
+            let path = self.program.path(self.program.op(add(at, CALL_ARG_PATH_OFFSET)));
+            if root == 0 {
+                if self.body_element_loan(in h, at, inout extra) {
+                    return true;
+                }
+                if !self.body_operand(in h, inc(at), inout ops) {
+                    return false;
+                }
+                let view = n32(u64_at(in h.vty, u64_at(in ops, ops.len() -% 1)));
+                let view_ty = default_type(inout self.ctx.types, view);
+                let copied = self.body_product_size(view_ty);
+                if !self.body_is_slice(view_ty) || copied == 0 || copied % WORD_BYTES != 0 {
+                    return false;
+                }
+                extra.push(ARG_COPY);
+                extra.push(copied);
+                return true;
+            }
+            let l = self.body_local(in h, root -% 1);
+            if l == NONE64 {
+                return false;
+            }
+            let local_ty = self.body_local_type(in h, l);
+            let lane = self.body_lane(local_ty);
+            if lane == LANE_PRODUCT {
+                // A struct or slice place lent its address (#2829):
+                // `Codegen::address` of the place again.
+                let path_id = self.program.op(add(at, CALL_ARG_PATH_OFFSET));
+                // A slice view passes a fresh copy of its header
+                // (`call_function_into`'s `expr` of the local).
+                let copied = if self.body_is_slice(local_ty) {
+                    self.body_product_size(local_ty)
+                } else {
+                    0
+                };
+                if self.body_is_slice(local_ty) && (path.n != 0 || copied % WORD_BYTES != 0) {
+                    return false;
+                }
+                extra.push(ARG_PLACE);
+                extra.push(l);
+                extra.push(copied);
+                if !self.body_path_offsets(local_ty, path_id, inout extra) {
+                    return false;
+                }
+                return true;
+            }
+            if path.n != 0 || lane == 0 {
+                return false;
+            }
+            extra.push(ARG_INOUT);
+            extra.push(l);
+            extra.push(lane);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    // `f(inout a[i])` of a fixed array: the argument at `at` names no place,
+    // only the element's value, the `Index` of a `Read` of `a` or of a field
+    // path of it. The callee takes the element's own address, so what it
+    // writes stays written when it fails. `Index` has checked the bounds.
+    // Writes `[ARG_ELEMENT, index, local, path offsets, stride]`, or nothing
+    // and returns false for any other value.
+    fn body_element_loan(inout self, in h: Header, at: u64, inout extra: ChunkSeq[u64]) -> bool {
+        let f = self.program.function(self.fi);
+        let element_at = self.table_def(f, self.program.op(inc(at)));
+        if element_at == NONE64 || self.program.inst(element_at).op != Op::Index {
+            return false;
+        }
+        let element = self.program.inst(element_at);
+        let read_at = self.table_def(f, self.program.op(element.a));
+        if read_at == NONE64 {
+            return false;
+        }
+        let read = self.program.inst(read_at);
+        if read.op != Op::Read || self.program.op(add(read.a, READ_PROJECTIONS)) != 0 {
+            return false;
+        }
+        let l = self.body_local(in h, self.program.op(read.a));
+        if l == NONE64 || self.split_of(l) != NONE64 {
+            return false;
+        }
+        let index = self.body_value(in h, self.program.op(inc(element.a)));
+        if index == NONE64 {
+            return false;
+        }
+        let index_ty = n32(u64_at(in h.vty, index));
+        if self.body_lane(index_ty) != LANE_I64 || self.body_kind(index_ty) != 0 {
+            return false;
+        }
+        let path_id = self.program.op(inc(read.a));
+        let mut array_ty = self.body_local_type(in h, l);
+        for k in 0..self.program.path(path_id).n {
+            let (next, _) = self.body_field_step(array_ty, self.program.path_name(path_id, k));
+            if next == NONE32 {
+                return false;
+            }
+            array_ty = next;
+        }
+        let mut len: u64 = 0;
+        let mut lane: u64 = 0;
+        let mut stride: u64 = 0;
+        if !self.array_elements(array_ty, inout len, inout lane, inout stride) {
+            return false;
+        }
+        // The callee loads and stores a whole scalar, so the element must
+        // fill its slot: a narrower or product element is not lent this way.
+        let element_lane = self.body_lane(element.ty);
+        let filled = (element_lane == LANE_I64 || element_lane == LANE_F64) && stride == WORD_BYTES;
+        if !filled || element_lane != lane {
+            return false;
+        }
+        extra.push(ARG_ELEMENT);
+        extra.push(index);
+        extra.push(l);
+        if !self.body_path_offsets(self.body_local_type(in h, l), path_id, inout extra) {
+            return false;
+        }
+        extra.push(stride);
         true
     }
 
@@ -13991,7 +14680,9 @@ impl Gen {
         self.body_yield_temporaries(in schedule);
         self.body_tmc_plan(f, in h);
         let mut pending = pending_temps();
-        if !h.fails.is_empty() || self.nested_depth != 0 {
+        pending.fails = !h.fails.is_empty() || self.nested_depth != 0;
+        // A graph of one block that cannot fail or return early keeps none.
+        if pending.fails || f.bc > 1 || self.body_returns_early(f) {
             self.body_abort_temps(f, in h, inout pending);
         }
         if !schedule.releases.is_empty() || !pending.entries.is_empty() {
@@ -14055,22 +14746,34 @@ impl Gen {
                 } else {
                     u64_at(in pending.heads, add(u64_at(in pending.bases, bi), ii))
                 };
+                // An early return and an abandoning branch free what is
+                // pending at once; a failure frees what is armed.
+                let returns = self.program.inst(x).op == Op::Exit;
                 loop {
                     if entry == 0 {
                         break;
                     }
                     let at = (entry -% 1) *% 2;
-                    let index = u64_at(in pending.entries, at);
+                    let word = u64_at(in pending.entries, at);
                     entry = u64_at(in pending.entries, inc(at));
+                    let abandoned = word >= PENDING_ENTRY_DROP;
+                    let index = if abandoned {
+                        word -% PENDING_ENTRY_DROP
+                    } else {
+                        word
+                    };
+                    let now = abandoned || (returns && !self.body_boxed_index(in h, index));
                     tree.clear();
                     let _ = self.body_temp_tree(n32(u64_at(in h.vty, index)), inout tree);
-                    block_words.push(INST_ARM_TEMP);
+                    block_words.push(if now { INST_DROP_TEMP } else { INST_ARM_TEMP });
                     block_words.push(index);
                     block_words.push(0);
                     block_words.push(NONE64);
                     block_words.push(tree.len());
                     block_words.extend(in tree.as_slice());
-                    held = inc(held);
+                    if !now {
+                        held = inc(held);
+                    }
                     replayed = inc(replayed);
                 }
                 let inst_op = self.program.inst(x).op;
@@ -15080,6 +15783,57 @@ fn word_in(in list: ChunkSeq[u64], x: u64) -> bool {
         }
     }
     false
+}
+
+// Whether name `name` is `head`, then `separator`, then more.
+fn names_extend(in names: Names, name: u32, head: u32, separator: u8) -> bool {
+    let n = names.size(head);
+    if names.size(name) <= n || names.byte(name, n) != separator {
+        return false;
+    }
+    for i in 0..n {
+        if names.byte(name, i) != names.byte(head, i) {
+            return false;
+        }
+    }
+    true
+}
+
+// The methods a vtable stub named `stub` stands for, as function indexes in
+// program order: each is named by the stub and then its `self` type.
+fn stub_methods(in program: Program, in names: Names, stub: u32) -> ChunkSeq[u64] {
+    let mut found: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if names.has_prefix(stub, in VTABLE_STUB.as_bytes()) {
+        for k in 0..program.fn_count() {
+            if names_extend(in names, program.function(k).name, stub, VTABLE_SEPARATOR) {
+                found.push(k);
+            }
+        }
+    }
+    found
+}
+
+// The methods the call `x` may run when the body expands them where it is
+// made, because one of them performs a handled effect (§7.3): the call then
+// compares the box's vtable with each one's. Empty for any other instruction.
+pub fn dyn_methods(
+    in program: Program,
+    in names: Names,
+    in rows: ChunkSeq[u64],
+    x: u64,
+) -> ChunkSeq[u64] {
+    let i = program.inst(x);
+    if i.op != Op::Call {
+        return ChunkSeq::new[u64]();
+    }
+    let found = stub_methods(in program, in names, n32(program.op(i.a)));
+    for k in 0..found.len() {
+        let name = program.function(u64_at(in found, k)).name;
+        if inline_callee_in(in rows, name) != NONE64 {
+            return found;
+        }
+    }
+    ChunkSeq::new[u64]()
 }
 
 // Read the effect row from the graph header without interning a type.

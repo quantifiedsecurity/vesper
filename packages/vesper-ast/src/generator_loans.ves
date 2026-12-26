@@ -1,6 +1,5 @@
 // Validate loans of named sequences before generator suspension splits
 // the original loop into poll and body states.
-use @vesper/check-data::util::{take_vector, return_vector};
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/check-data::types::TyPass;
@@ -16,9 +15,11 @@ use self::{
     EX_NAME,
     EX_TUPLE,
     EX_UNARY,
+    ExprNode,
     FieldNode,
     FnNode,
     ParamNode,
+    StmtNode,
     TYPE_NAMED,
     VariantNode,
     list_at,
@@ -45,15 +46,16 @@ use self::generators::{
     STMT_LET,
     binding_matches,
     capture_constructor_type,
-    collect_pattern_bindings,
+    generator_direct_callee,
+    generator_expr_type,
     generator_statement,
 };
 use self::lower::{L, ex, inc, n32, u32_at, w};
+use self::try_option::VIEW_METHOD;
 
-copy struct LoanBinding {
-    name: u32,
-    ty: u32,
-}
+const LENGTH_METHOD: Str = "len";
+const EMPTY_METHOD: Str = "is_empty";
+const ITEM_METHOD: Str = "try_get";
 
 struct LoanPlace {
     root: u32,
@@ -70,59 +72,116 @@ pub fn check_generator_sequence_loans(
     if body.kind != EX_BLOCK {
         return true;
     }
-    let mut bindings = ChunkSeq::new[LoanBinding]();
+    // Every loop of the body, however deeply nested.
+    let end = l.ast.exprs.len();
+    for i in 0..end {
+        let id = n32(i);
+        let node = ex(in l, id);
+        if node.kind == EX_FOR
+            && body.start <= node.start
+            && node.end <= body.end
+            && !check_sequence_loop(inout l, constructor, id, in controls)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The type of the binding `name` that the loop `at` sees: that of the latest
+// `let` of it before the loop in an enclosing block, or else of a `sink`
+// parameter.
+fn loan_binding_type(inout l: L, constructor: FnNode, at: ExprNode, name: u32) -> u32 {
+    let body = ex(in l, constructor.body);
+    let mut latest: u64 = 0;
+    let mut found: Option[StmtNode] = Option::None;
+    let end = l.ast.exprs.len();
+    for i in 0..end {
+        let block = ex(in l, n32(i));
+        if block.kind != EX_BLOCK
+            || block.start < body.start
+            || block.start > at.start
+            || block.end < at.end
+            || block.end > body.end
+        {
+            continue;
+        }
+        for j in 0..list_len(in l.ast, block.a) {
+            let stmt = generator_statement(in l, list_at(in l.ast, block.a, j));
+            if stmt.kind != STMT_LET {
+                continue;
+            }
+            let value = ex(in l, stmt.value);
+            if value.end <= at.start
+                && w(value.start) >= latest
+                && binding_matches(in l.ast, stmt.pat, name, true)
+            {
+                latest = w(value.start);
+                found = Option::Some(stmt);
+            }
+        }
+    }
+    if let Option::Some(stmt) = found {
+        return loan_let_type(inout l, stmt);
+    }
     for i in 0..list_len(in l.ast, constructor.params) {
         if let Option::Some(param) = l.ast.params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, constructor.params, i)))
         {
-            if param.pass == TyPass::Sink {
-                bindings.push(LoanBinding { name: param.name, ty: param.ty });
+            if param.name == name && param.pass == TyPass::Sink {
+                return param.ty;
             }
         }
     }
-    for i in 0..list_len(in l.ast, body.a) {
-        let stmt = generator_statement(in l, list_at(in l.ast, body.a, i));
-        if !check_sequence_loop(inout l, stmt.value, in bindings.as_slice(), in controls) {
-            return false;
-        }
-        if stmt.kind == STMT_LET {
-            let pat = pat_at(in l.ast, stmt.pat);
-            if pat.kind == PAT_BIND {
-                let mut ty = stmt.ty;
-                if type_at(in l.ast, ty).kind == INFERRED_TYPE {
-                    let value = ex(in l, stmt.value);
-                    if value.kind == EX_CALL {
-                        let callee = ex(in l, value.a);
-                        if callee.kind == EX_NAME {
-                            ty = capture_constructor_type(inout l, callee.a, value.b, value.c);
-                        }
-                    }
-                }
-                bindings.push(LoanBinding { name: pat.a, ty });
-            } else {
-                let mut patterns = take_vector[u32](inout l.scratch.ids);
-                collect_pattern_bindings(in l.ast, stmt.pat, inout patterns);
-                for j in 0..patterns.len() {
-                    let binding = pat_at(in l.ast, u32_at(in patterns, j));
-                    bindings.push(LoanBinding { name: binding.a, ty: none() });
-                }
-                return_vector[u32](inout l.scratch.ids, sink patterns);
-            }
+    none()
+}
+
+fn loan_let_type(inout l: L, stmt: StmtNode) -> u32 {
+    if pat_at(in l.ast, stmt.pat).kind != PAT_BIND {
+        return none();
+    }
+    if type_at(in l.ast, stmt.ty).kind != INFERRED_TYPE {
+        return stmt.ty;
+    }
+    let probed = generator_expr_type(in l, stmt.value);
+    if probed != none() {
+        return probed;
+    }
+    let value = ex(in l, stmt.value);
+    if value.kind != EX_CALL {
+        return none();
+    }
+    if let Option::Some(f) = generator_direct_callee(in l, value) {
+        return f.result;
+    }
+    let callee = ex(in l, value.a);
+    if callee.kind != EX_NAME {
+        return none();
+    }
+    capture_constructor_type(inout l, callee.a, value.b, value.c)
+}
+
+// The place that `id` views: `id` itself, or the receiver of `.as_slice()`.
+fn loan_viewed(in l: L, id: u32) -> u32 {
+    let node = ex(in l, id);
+    if node.kind == EX_CALL && list_len(in l.ast, node.b) == 0 && list_len(in l.ast, node.c) == 0 {
+        let callee = ex(in l, node.a);
+        if callee.kind == EX_FIELD
+            && l.ast.names.symbol_eq(symbol_from_id(callee.b), in VIEW_METHOD)
+        {
+            return callee.a;
         }
     }
-    check_sequence_loop(inout l, body.b, in bindings.as_slice(), in controls)
+    id
 }
 
 fn check_sequence_loop(
     inout l: L,
+    constructor: FnNode,
     id: u32,
-    in bindings: Slice[LoanBinding],
     in controls: ChunkSeq[u32],
 ) -> bool {
     let node = ex(in l, id);
-    if node.kind != EX_FOR {
-        return true;
-    }
     let mut suspends = false;
     for i in 0..controls.len() {
         let edge = ex(in l, u32_at(in controls, i));
@@ -134,20 +193,12 @@ fn check_sequence_loop(
     if !suspends {
         return true;
     }
-    let place = loan_place(in l, node.b);
+    let place = loan_place(in l, loan_viewed(in l, node.b));
     let root = ex(in l, place.root);
     if root.kind != EX_NAME || pattern_hides(in l, node.a, root.a) {
         return true;
     }
-    let mut ty = none();
-    for i in 0..bindings.len() {
-        if let Option::Some(binding) = bindings.try_get(bindings.len() -% inc(i)) {
-            if binding.name == root.a {
-                ty = binding.ty;
-                break;
-            }
-        }
-    }
+    let mut ty = loan_binding_type(inout l, constructor, node, root.a);
     for i in 0..place.fields.len() {
         ty = loan_field_type(in l, ty, u32_at(in place.fields, place.fields.len() -% inc(i)));
     }
@@ -240,6 +291,21 @@ fn overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
     true
 }
 
+// Whether the method call `call` of `method` only reads its receiver and
+// answers no view of it.
+fn loan_reads(in l: L, call: ExprNode, method: u32) -> bool {
+    if list_len(in l.ast, call.b) != 0 {
+        return false;
+    }
+    let symbol = symbol_from_id(method);
+    if l.ast.names.symbol_eq(symbol, in ITEM_METHOD) {
+        return true;
+    }
+    list_len(in l.ast, call.c) == 0
+        && (l.ast.names.symbol_eq(symbol, in LENGTH_METHOD)
+            || l.ast.names.symbol_eq(symbol, in EMPTY_METHOD))
+}
+
 fn loan_conflict(
     in l: L,
     id: u32,
@@ -272,13 +338,11 @@ fn loan_conflict(
             let callee = ex(in l, node.a);
             if allow_len && callee.kind == EX_FIELD {
                 let receiver = loan_place(in l, callee.a);
-                let direct_len = l.ast.names.symbol_eq(symbol_from_id(callee.b), in "len")
-                    && list_len(in l.ast, node.b) == 0
-                    && list_len(in l.ast, node.c) == 0
+                let direct_read = loan_reads(in l, node, callee.b)
                     && ex(in l, receiver.root).kind == EX_NAME
                     && receiver.fields.len() == path.len()
                     && overlap(in receiver.fields, in path);
-                if !direct_len {
+                if !direct_read {
                     if let Option::Some(conflict) = loan_conflict(
                         in l,
                         callee.a,

@@ -1,5 +1,7 @@
 test {
+    use self::checks::{CheckedRule, OPT_IN_SLOT, TautologyCheck, check_id, check_opt_in, FlowCheck};
     use self::policy::{
+        denied_checks,
         lint_available,
         lint_code,
         lint_code_number,
@@ -10,6 +12,7 @@ test {
         lint_id,
         lint_id_from_code,
         lint_name,
+        lint_rule,
         lint_severity,
         parse_hierarchical_policy,
         policy_error_message,
@@ -66,7 +69,7 @@ test {
             let idiom = lint_id(in "manual_wire_endian_shift");
             let pedantic = lint_id(in "missed_fip_opportunity");
             let restriction = lint_id(in "restricted_arithmetic_or_alloc");
-            let legacy = lint_id(in "unredacted_pii_boundary");
+            let redaction = lint_id(in "unredacted_pii_boundary");
             lint_severity(in p.as_slice(), correct) == severity_deny()
                 && lint_severity(in p.as_slice(), suspicious) == severity_warn()
                 && lint_severity(in p.as_slice(), substructural) == severity_warn()
@@ -75,7 +78,8 @@ test {
                 && lint_severity(in p.as_slice(), idiom) == severity_warn()
                 && lint_severity(in p.as_slice(), pedantic) == severity_allow()
                 && lint_severity(in p.as_slice(), restriction) == severity_allow()
-                && lint_severity(in p.as_slice(), legacy) == 0
+                && lint_severity(in p.as_slice(), redaction) == severity_warn()
+                && lint_available(redaction)
                 && !lint_configured(in p.as_slice(), correct)
                 && !lint_explicit(in p.as_slice(), correct)
                 && lint_default(correct) == severity_deny()
@@ -95,18 +99,18 @@ test {
             let correct = lint_id(in "loop_progress_defect");
             let suspicious = lint_id(in "imprecise_float_equality");
             let hazard = lint_id(in "checked_arith_in_loan_hazard");
-            let legacy = lint_id(in "early_cancel_checkpoint");
+            let cancel = lint_id(in "early_cancel_checkpoint");
             lint_severity(in p.as_slice(), explicit) == severity_deny()
                 && lint_severity(in p.as_slice(), substructural) == severity_allow()
                 && lint_severity(in p.as_slice(), correct) == severity_warn()
                 && lint_severity(in p.as_slice(), suspicious) == severity_deny()
                 && lint_severity(in p.as_slice(), hazard) == severity_deny()
-                && lint_severity(in p.as_slice(), legacy) == severity_warn()
+                && lint_severity(in p.as_slice(), cancel) == severity_warn()
                 && lint_explicit(in p.as_slice(), explicit)
                 && !lint_explicit(in p.as_slice(), substructural)
                 && lint_configured(in p.as_slice(), hazard)
                 && lint_available(hazard)
-                && !lint_available(legacy)
+                && lint_available(cancel)
                 && p.len() > policy_usage_offset()
         } with {
             return ok => ok,
@@ -161,10 +165,6 @@ test {
                 in "[lints.vesper.groups]\ncorrectness = 'warn'\n\"correctnes\\u0073\" = 'allow'",
                 in "invalid TOML syntax or duplicate key",
             )
-            && rejected_as(
-                in "[lints.vesper.groups]\ncorrectness = 'allow'\n[lints.vesper]\nearly_cancel_checkpoint = 'deny'",
-                in "requested deny lint is not implemented",
-            )
     }
 
     fn test_group_policy_respects_preflight_work_limit() -> bool {
@@ -183,5 +183,76 @@ test {
             raise(error, _continuation) =>
                 eq_str(in policy_failure_message(error), in "policy work limit"),
         }
+    }
+
+    fn self_assignment() -> u64 {
+        check_id(CheckedRule::Tautology, TautologyCheck::SelfAssignment)
+    }
+
+    fn test_check_names_round_trip_under_their_rule() -> bool {
+        let id = self_assignment();
+        lint_id(in "self_assignment") == id
+            && eq_str(in lint_name(id), in "self_assignment")
+            && eq_str(in lint_code(id), in "L0601")
+            && lint_rule(id) == lint_id(in "tautological_or_identical_op")
+            && lint_available(id)
+            && !check_opt_in(id)
+            && check_opt_in(check_id(CheckedRule::Tautology, OPT_IN_SLOT))
+            && lint_id(in "single_match")
+                == check_id(CheckedRule::RedundantFlow, FlowCheck::SingleMatch)
+    }
+
+    fn test_checks_take_their_rule_level_unless_set() -> bool {
+        let manifest = "[lints.vesper]\ntautological_or_identical_op = 'allow'\nself_assignment = 'warn'\n";
+        handle Fail[LintFail] in {
+            let plain = read_hierarchical_policy(in "");
+            let set = read_hierarchical_policy(in manifest);
+            let own = self_assignment();
+            let inherited = lint_id(in "modulo_one");
+            lint_severity(in plain.as_slice(), own) == severity_deny()
+                && !lint_configured(in plain.as_slice(), own)
+                && lint_severity(in set.as_slice(), own) == severity_warn()
+                && lint_explicit(in set.as_slice(), own)
+                && lint_severity(in set.as_slice(), inherited) == severity_allow()
+                && lint_configured(in set.as_slice(), inherited)
+                && !lint_explicit(in set.as_slice(), inherited)
+                && denied_checks(in set.as_slice()).is_empty()
+        } with {
+            return ok => ok,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    // A rule's or group's level never turns an opt-in check on.
+    fn test_opt_in_checks_wait_for_their_own_name() -> bool {
+        let rule = "[lints.vesper]\nrestricted_arithmetic_or_alloc = 'deny'";
+        let own = "[lints.vesper]\nwildcard_enum_match_arm = 'warn'";
+        handle Fail[LintFail] in {
+            let by_rule = read_hierarchical_policy(in rule);
+            let by_name = read_hierarchical_policy(in own);
+            let id = lint_id(in "wildcard_enum_match_arm");
+            check_opt_in(id)
+                && lint_severity(in by_rule.as_slice(), id) == severity_allow()
+                && lint_severity(in by_name.as_slice(), id) == severity_warn()
+        } with {
+            return ok => ok,
+            raise(_error, _continuation) => false,
+        }
+    }
+
+    fn test_checks_can_be_denied_by_name() -> bool {
+        let listed = handle Fail[LintFail] in {
+            let p = read_hierarchical_policy(in "[lints.vesper]\nerasing_op = 'deny'");
+            let denied = denied_checks(in p.as_slice());
+            denied.len() == 1 && denied.try_get(0) == Option::Some(lint_id(in "erasing_op"))
+        } with {
+            return ok => ok,
+            raise(_error, _continuation) => false,
+        };
+        listed
+            && rejected_as(
+                in "[lints.vesper]\nno_such_check = 'warn'",
+                in "unknown Vesper lint name",
+            )
     }
 }

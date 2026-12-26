@@ -10,6 +10,8 @@ use @vesper/check-data::util::{return_vector, take_vector, u32_at, u8_at};
 use @vesper/check-data::world::{Bounds, Generic, VECTOR_TYPE_ARGS, bounds_new, mode_of};
 use self::adt_bounds::function_bounds;
 
+const TILED_REGION_ARITY: u32 = 2;
+const TILED_REGION_ARG: u64 = 1;
 const NONE32: u32 = 4294967295;
 
 // `capability_effects::is_capability_effect` (and `Isa`).
@@ -285,6 +287,10 @@ fn region_label_nodes(in ck: Ck, input_types: u64) -> ChunkSeq[u32] {
         if node.kind == TyKind::Named && k.region_handle(node.name) && node.n != 0 {
             labels.push(ck.ctx.types.arg(wrapping_u32(t), 0));
         }
+        // The region of a `TiledSeq[T, r]` is its second argument.
+        if node.kind == TyKind::Named && node.name == k.tiled_seq && node.n == TILED_REGION_ARITY {
+            labels.push(ck.ctx.types.arg(wrapping_u32(t), TILED_REGION_ARG));
+        }
     }
     labels
 }
@@ -302,16 +308,21 @@ fn contains(in s: ChunkSeq[u32], v: u32) -> bool {
 // `input_types` types) may be one `valid_effects` rejects. The interned types
 // lose the scope they are written in: their arguments' modes are read in the
 // checker's bounds as they stand.
-fn type_rows(inout ck: Ck, input_types: u64) -> bool {
+fn type_rows(inout ck: Ck, input_types: u64, in columns: ChunkSeq[u32]) -> bool {
     let bounds = replace(inout ck.bounds, sink bounds_new());
-    let found = type_rows_in(inout ck, input_types, in bounds);
+    let found = type_rows_in(inout ck, input_types, in bounds, in columns);
     ck.bounds = bounds;
     found
 }
 
-fn type_rows_in(inout ck: Ck, input_types: u64, in bounds: Bounds) -> bool {
+fn type_rows_in(
+    inout ck: Ck,
+    input_types: u64,
+    in bounds: Bounds,
+    in columns: ChunkSeq[u32],
+) -> bool {
     let mut args = take_vector[u32](inout ck.work.ids);
-    let checked = type_rows_in_with_buffers(in ck, input_types, in bounds, inout args);
+    let checked = type_rows_in_with_buffers(in ck, input_types, in bounds, in columns, inout args);
     return_vector[u32](inout ck.work.ids, sink args);
     checked
 }
@@ -320,6 +331,7 @@ fn type_rows_in_with_buffers(
     in ck: Ck,
     input_types: u64,
     in bounds: Bounds,
+    in columns: ChunkSeq[u32],
     inout args: ChunkSeq[u32],
 ) -> bool {
     let labels = region_label_nodes(in ck, input_types);
@@ -334,6 +346,13 @@ fn type_rows_in_with_buffers(
             continue;
         }
         let row = ck.ctx.types.row(node.r2);
+        if node.kind == TyKind::Row
+            && row.n == 0
+            && row.tail != 0
+            && contains(in columns, row.tail -% 1)
+        {
+            continue;
+        }
         if row.tail != 0 && !row_generic(in ck, row.tail -% 1) {
             return true;
         }
@@ -431,8 +450,16 @@ pub fn isa_profile_nodes(in ck: Ck, input_types: u64) -> ChunkSeq[u32] {
 }
 
 // Whether a declared row of the checked world may be invalid.
-pub fn maybe_invalid_rows(inout ck: Ck, input_types: u64, unknown_ok: bool, isa_ok: bool) -> bool {
-    sig_rows(inout ck, unknown_ok, isa_ok) || type_rows(inout ck, input_types)
+// `columns` are the names the column arguments of tiled sequence operations
+// spell: written bare, one is read as a row of that row variable alone.
+pub fn maybe_invalid_rows(
+    inout ck: Ck,
+    input_types: u64,
+    unknown_ok: bool,
+    isa_ok: bool,
+    in columns: ChunkSeq[u32],
+) -> bool {
+    sig_rows(inout ck, unknown_ok, isa_ok) || type_rows(inout ck, input_types, in columns)
 }
 
 fn byte_of(in s: Slice[u8], i: u64) -> u8 {

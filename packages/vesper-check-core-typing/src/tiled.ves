@@ -1,0 +1,734 @@
+// The `TiledSeq[T]` and `TiledSeq[T, r]` rules of `tiled(N) struct` records
+// (manuscript section 13.5): the constructors, the operations as methods and
+// as `TiledSeq::` paths, and the signature rule (E1504). The declaration rules
+// (E1501 to E1503) are @vesper/check-regions-seqs', the ISA capability of a
+// tile load (E1403) is its `isa` walk, and the column projections of a
+// parameter are @vesper/check-diagnostics::projections'. A tile load of a cold
+// column (E1505) is reported there too, from the sites recorded here: core
+// typing does not know a field's temperature.
+
+use @vesper/check-data::types::{TyKind, TyMode, default_type};
+use @vesper/check-data::util::{add, n32, u32_at, w};
+use self::exprs::{
+    Arg,
+    Ck,
+    Ex,
+    actual_arg,
+    check_realtime_allocation,
+    expect_type,
+    expr,
+    expr_expected,
+    expr_lent,
+    lookup,
+    mark_mutable_place,
+    mode,
+    named,
+    note_place_marker,
+    record,
+};
+use self::methods::{Typed, arg_of_type, by_value, is_qualified, peek_type};
+use self::opfacts::place_root;
+use self::regions::{region_capability, region_row, require_region_capability};
+use self::report::{error, fail, help};
+use self::vectors::tile_vector;
+
+const NONE32: u32 = 4294967295;
+
+// The expression kind of a name (keep equal to exprs.ves).
+const E_NAME: u8 = 5;
+
+// Argument passing (keep equal to exprs.ves).
+const P_IN: u8 = 0;
+const P_INOUT: u8 = 1;
+
+const PREFIX: Str = "TiledSeq::";
+
+// A `TiledSeq`'s type arguments: its element, then its region's row.
+const REGION_ARITY: u32 = 2;
+
+// The arguments of the constructors.
+const CAPACITY_ARGS: u32 = 1;
+const REGION_ARGS: u32 = 2;
+
+// The type arguments a path call may write before the column or the profile:
+// `TiledSeq::col_get[T, @c]`.
+const PATH_ELEMENT_ARGS: u32 = 1;
+
+// What an operation is called on.
+pub copy enum TiledOp {
+    TiledNew,
+    TiledWithCapacity,
+    TiledWithRegion,
+    TiledLen,
+    TiledTileCount,
+    TiledPush,
+    TiledGet,
+    TiledSet,
+    TiledColGet,
+    TiledColSet,
+    TiledLoadTileVec,
+    TiledUnknown,
+}
+
+// The operation the name `name` is.
+fn operation(in ck: Ck, name: u32) -> TiledOp {
+    if is_qualified(in ck, name, "len") {
+        TiledOp::TiledLen
+    } else if is_qualified(in ck, name, "tile_count") {
+        TiledOp::TiledTileCount
+    } else if is_qualified(in ck, name, "push") {
+        TiledOp::TiledPush
+    } else if is_qualified(in ck, name, "get") {
+        TiledOp::TiledGet
+    } else if is_qualified(in ck, name, "set") {
+        TiledOp::TiledSet
+    } else if is_qualified(in ck, name, "col_get") {
+        TiledOp::TiledColGet
+    } else if is_qualified(in ck, name, "col_set") {
+        TiledOp::TiledColSet
+    } else if is_qualified(in ck, name, "load_tile_vec") {
+        TiledOp::TiledLoadTileVec
+    } else {
+        TiledOp::TiledUnknown
+    }
+}
+
+fn writes(op: TiledOp) -> bool {
+    match op {
+        TiledOp::TiledPush | TiledOp::TiledSet | TiledOp::TiledColSet => true,
+        _ => false,
+    }
+}
+
+// The operations that name a column.
+fn columned(op: TiledOp) -> bool {
+    match op {
+        TiledOp::TiledColGet | TiledOp::TiledColSet | TiledOp::TiledLoadTileVec => true,
+        _ => false,
+    }
+}
+
+// The operands after the receiver.
+fn operands(op: TiledOp) -> u32 {
+    match op {
+        TiledOp::TiledPush | TiledOp::TiledGet | TiledOp::TiledColGet | TiledOp::TiledLoadTileVec =>
+            1,
+        TiledOp::TiledSet | TiledOp::TiledColSet => 2,
+        _ => 0,
+    }
+}
+
+// Whether `ty` is a `TiledSeq[T]` or a `TiledSeq[T, r]`.
+pub fn is_tiled_seq(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && node.name == ck.ctx.world.k.tiled_seq
+        && (node.n == 1 || node.n == REGION_ARITY)
+}
+
+// How the method `method` borrows a `TiledSeq` receiver: `inout` for the
+// operations that write it.
+pub fn tiled_writes(in ck: Ck, method: u32) -> bool {
+    writes(operation(in ck, method))
+}
+
+// Whether `method` is an operation of a `TiledSeq`.
+pub fn tiled_method_named(in ck: Ck, method: u32) -> bool {
+    match operation(in ck, method) {
+        TiledOp::TiledUnknown => false,
+        _ => true,
+    }
+}
+
+// The index in `World.adts` of the tiled struct `ty`, or NONE32.
+pub fn tiled_record(in ck: Ck, ty: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return NONE32;
+    }
+    let id = ck.ctx.world.lookup(node.name);
+    if id == NONE32 || ck.ctx.world.adt(id).tile == 0 {
+        return NONE32;
+    }
+    id
+}
+
+// Whether `ty` is a type parameter, whose instances are checked where they are
+// made.
+fn parameter(in ck: Ck, ty: u32) -> bool {
+    let node = ck.ctx.types.node(ty);
+    node.kind == TyKind::Named
+        && node.n == 0
+        && ck.ctx.world.lookup(node.name) == NONE32
+        && !ck.ctx.world.k.is_scalar(node.name)
+}
+
+// E1504: the element of a `TiledSeq` written at `start..end` is a
+// `tiled(N) struct`.
+pub fn require_tiled_record(inout ck: Ck, elem: u32, start: u64, end: u64) {
+    if elem == ck.ctx.types.infer || tiled_record(in ck, elem) != NONE32 || parameter(in ck, elem) {
+        return;
+    }
+    let node = ck.ctx.types.node(elem);
+    if node.kind == TyKind::Named && ck.ctx.world.lookup(node.name) != NONE32 {
+        fail(
+            inout ck,
+            "E1504 TiledSeq[T] requires a 'tiled(N) struct' type argument, but '$n' is not tiled",
+            w(node.name),
+            0,
+            0,
+            start,
+            end,
+        );
+    } else {
+        fail(
+            inout ck,
+            "E1504 TiledSeq[T] requires a 'tiled(N) struct' element type, found '$t'",
+            w(elem),
+            0,
+            0,
+            start,
+            end,
+        );
+    }
+}
+
+// E1504 for a parameter or a result of the type `ty` that is a `TiledSeq`.
+pub fn check_tiled_annotation(inout ck: Ck, ty: u32, start: u64, end: u64) {
+    if ty != NONE32 && is_tiled_seq(in ck, ty) {
+        let elem = ck.ctx.types.arg(ty, 0);
+        require_tiled_record(inout ck, elem, start, end);
+    }
+}
+
+// The type argument `index` of the call `ex` as it is written.
+fn written(in ck: Ck, ex: Ex, index: u32) -> u32 {
+    u32_at(in ck.targs, add(w(ex.b), w(index)))
+}
+
+// The column the type argument `ty` names (`@mass`, or `mass`), or NONE32.
+fn column_name(in ck: Ck, ty: u32) -> u32 {
+    let node = ck.ctx.types.node(ty);
+    if node.kind == TyKind::Row {
+        let row = ck.ctx.types.row(node.r2);
+        if row.n == 0 && row.tail != 0 {
+            return row.tail -% 1;
+        }
+        return NONE32;
+    }
+    if node.kind == TyKind::Named && node.n == 0 {
+        return node.name;
+    }
+    NONE32
+}
+
+// The column the method `method` of the call `ex` reads or writes, when it is
+// one of the column operations and names one, else NONE32.
+pub fn call_column(in ck: Ck, ex: Ex, method: u32) -> u32 {
+    if !columned(operation(in ck, method)) || ex.m == 0 {
+        return NONE32;
+    }
+    // The column is the last type argument written.
+    column_name(in ck, written(in ck, ex, ex.m -% 1))
+}
+
+// Whether `method` reads only the sequence's length.
+pub fn tiled_metadata(in ck: Ck, method: u32) -> bool {
+    match operation(in ck, method) {
+        TiledOp::TiledLen | TiledOp::TiledTileCount => true,
+        _ => false,
+    }
+}
+
+// The type of the column `column` of the tiled struct `record`, or NONE32.
+pub fn column_type(in ck: Ck, record: u32, column: u32) -> u32 {
+    let adt = ck.ctx.world.adt(record);
+    if adt.vn == 0 {
+        return NONE32;
+    }
+    let variant = ck.ctx.world.variant(w(adt.va));
+    let field = ck.ctx.world.find_field(variant, column);
+    if field == NONE32 {
+        return NONE32;
+    }
+    ck.ctx.world.field(w(field)).ty
+}
+
+// Every argument of `ex` from `first` typed, for a call whose operands are not
+// checked against anything.
+fn drain(inout ck: Ck, ex: Ex, first: u32) {
+    for i in first..ex.n {
+        let arg = actual_arg(in ck, ex, w(i));
+        let _ = expr(inout ck, arg.expr);
+    }
+}
+
+// An index operand: a `u64` by value.
+fn index_operand(inout ck: Ck, ex: Ex, at: u32) {
+    let u64_ty = named(inout ck, ck.ctx.world.k.u64_);
+    let arg = actual_arg(in ck, ex, w(at));
+    let callee = ck.ex(ex.x);
+    by_value(inout ck, arg, callee.y);
+    arg_of_type(inout ck, arg.expr, u64_ty);
+}
+
+// An operand stored in the sequence, of type `want`.
+fn value_operand(inout ck: Ck, ex: Ex, at: u32, want: u32) {
+    let arg = actual_arg(in ck, ex, w(at));
+    let ty = expr_expected(inout ck, arg.expr, want);
+    if !arg.explicit {
+        note_place_marker(inout ck, arg.expr, ex, ty);
+    }
+    if !ck.skip {
+        let value = ck.ex(arg.expr);
+        expect_type(inout ck, want, ty, value.start, value.end);
+    }
+}
+
+// The element of a constructor: the written type argument, else the expected
+// sequence's.
+fn constructed_element(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    if ex.m > 1 {
+        error(inout ck, "E0205 TiledSeq constructor expects 1 type argument", ex.start, ex.end);
+        return hole;
+    }
+    if ex.m == 0 && !is_tiled_seq(in ck, expected) {
+        error(
+            inout ck,
+            "E0208 cannot infer element type of TiledSeq; write TiledSeq::new[T]()",
+            ex.start,
+            ex.end,
+        );
+        return hole;
+    }
+    let elem = if ex.m == 1 {
+        written(in ck, ex, 0)
+    } else {
+        ck.ctx.types.arg(expected, 0)
+    };
+    let defaulted = default_type(inout ck.ctx.types, elem);
+    require_tiled_record(inout ck, defaulted, ex.start, ex.end);
+    defaulted
+}
+
+// `TiledSeq::with_region[T](r, capacity)`: a sequence of the region `r`.
+fn with_region(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    if ex.n != REGION_ARGS {
+        error(inout ck, "E0207", ex.start, ex.end);
+        drain(inout ck, ex, 0);
+        return hole;
+    }
+    let region = actual_arg(in ck, ex, 0);
+    let region_ex = ck.ex(region.expr);
+    if region.explicit && region.pass != P_IN {
+        error(
+            inout ck,
+            "E0308 TiledSeq::with_region takes region capability by 'in'",
+            region_ex.start,
+            region_ex.end,
+        );
+    }
+    let label = if region_ex.kind == E_NAME && lookup(in ck, region_ex.x) == NONE32 {
+        region_capability(inout ck, region_ex.x)
+    } else {
+        0
+    };
+    if label == 0 {
+        error(
+            inout ck,
+            "E0790 TiledSeq::with_region expects an active 'region' capability as its first argument",
+            region_ex.start,
+            region_ex.end,
+        );
+        let _ = expr(inout ck, region.expr);
+    } else {
+        // The capability is not a value, so its name is left untyped.
+        require_region_capability(inout ck, label);
+    }
+    index_operand(inout ck, ex, CAPACITY_ARGS);
+    let elem = constructed_element(inout ck, ex, expected);
+    if ck.skip || elem == hole {
+        return hole;
+    }
+    if label == 0 {
+        return ck.ctx.types.named1(ck.ctx.world.k.tiled_seq, elem);
+    }
+    let row = region_row(inout ck, label);
+    let sym = ck.ctx.world.k.tiled_seq;
+    ck.ctx.types.named2(sym, elem, row)
+}
+
+// The path call `TiledSeq::op(..)` named `callee`, or NONE32 when the name is
+// outside the `TiledSeq::` namespace.
+pub fn tiled_path_call(inout ck: Ck, ex: Ex, callee: u32, expected: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(callee, inout text);
+    let prefix = PREFIX.as_bytes();
+    if text.len() <= prefix.len() || !text.as_slice()[0..prefix.len()].eq(in prefix) {
+        return NONE32;
+    }
+    let name = ck.ctx.names.intern(in text.as_slice()[prefix.len()..text.len()]);
+    if is_qualified(in ck, name, "new") || is_qualified(in ck, name, "with_capacity") {
+        let capacity = is_qualified(in ck, name, "with_capacity");
+        let arity: u32 = if capacity { CAPACITY_ARGS } else { 0 };
+        if ex.n != arity {
+            error(inout ck, "E0207", ex.start, ex.end);
+            drain(inout ck, ex, 0);
+        } else if capacity {
+            check_realtime_allocation(inout ck, ex);
+            index_operand(inout ck, ex, 0);
+        }
+        let elem = constructed_element(inout ck, ex, expected);
+        if ck.skip || elem == hole {
+            return hole;
+        }
+        return ck.ctx.types.named1(ck.ctx.world.k.tiled_seq, elem);
+    }
+    if is_qualified(in ck, name, "with_region") {
+        check_realtime_allocation(inout ck, ex);
+        return with_region(inout ck, ex, expected);
+    }
+    let op = operation(in ck, name);
+    let unknown = match op {
+        TiledOp::TiledUnknown => true,
+        _ => false,
+    };
+    if unknown {
+        fail(inout ck, "E1508 unknown TiledSeq operation '$n'", w(callee), 0, 0, ex.start, ex.end);
+        drain(inout ck, ex, 0);
+        return hole;
+    }
+    if ex.n == 0 {
+        error(inout ck, "E0207", ex.start, ex.end);
+        return hole;
+    }
+    let receiver = actual_arg(in ck, ex, 0);
+    let base_ty = peek_type(inout ck, receiver.expr);
+    if !is_tiled_seq(in ck, base_ty) {
+        if base_ty == hole {
+            ck.skip = true;
+            return hole;
+        }
+        let at = ck.ex(receiver.expr);
+        fail(
+            inout ck,
+            "E0200 'TiledSeq::' operations take a TiledSeq, found '$t'",
+            w(base_ty),
+            0,
+            0,
+            at.start,
+            at.end,
+        );
+        drain(inout ck, ex, 0);
+        return hole;
+    }
+    let want = if writes(op) { P_INOUT } else { P_IN };
+    let at = ck.ex(receiver.expr);
+    if receiver.explicit && receiver.pass != want {
+        error(inout ck, "E0308", at.start, at.end);
+    }
+    if want == P_INOUT {
+        let root = place_root(in ck, receiver.expr);
+        if root != NONE32 {
+            mark_mutable_place(inout ck, receiver.expr, lookup(in ck, root));
+        }
+    }
+    // `TiledSeq::col_get[T, @c]` names the element before the column.
+    let mut skipped_types: u32 = 0;
+    let element_written = columned(op) && ex.m > PATH_ELEMENT_ARGS && {
+        let first = written(in ck, ex, 0);
+        tiled_record(in ck, first) != NONE32
+    };
+    if element_written {
+        let first = written(in ck, ex, 0);
+        let elem = ck.ctx.types.arg(base_ty, 0);
+        expect_type(inout ck, first, elem, at.start, at.end);
+        skipped_types = PATH_ELEMENT_ARGS;
+    }
+    operation_type(inout ck, ex, op, name, receiver.expr, base_ty, 1, skipped_types)
+}
+
+// The method call `ex` whose callee is the field `callee`, when its receiver
+// is a `TiledSeq`.
+pub fn tiled_method(inout ck: Ck, ex: Ex, callee: Ex) -> Typed {
+    let base = callee.x;
+    let base_ty = peek_type(inout ck, base);
+    if !is_tiled_seq(in ck, base_ty) {
+        return Typed { handled: false, ty: NONE32 };
+    }
+    let op = operation(in ck, callee.y);
+    let unknown = match op {
+        TiledOp::TiledUnknown => true,
+        _ => false,
+    };
+    if unknown {
+        fail(
+            inout ck,
+            "E1508 unknown method '$n' on TiledSeq",
+            w(callee.y),
+            0,
+            0,
+            ex.start,
+            ex.end,
+        );
+        let _ = expr_lent(inout ck, base);
+        drain(inout ck, ex, 0);
+        return Typed { handled: true, ty: ck.ctx.types.infer };
+    }
+    let ty = operation_type(inout ck, ex, op, callee.y, base, base_ty, 0, 0);
+    Typed { handled: true, ty }
+}
+
+// The operation `op` (named `name`) on the sequence `base` of type `base_ty`.
+// Its operands start at argument `first`, and its column or profile at type
+// argument `skipped`.
+fn operation_type(
+    inout ck: Ck,
+    ex: Ex,
+    op: TiledOp,
+    name: u32,
+    base: u32,
+    base_ty: u32,
+    first: u32,
+    skipped: u32,
+) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let elem = ck.ctx.types.arg(base_ty, 0);
+    let record_id = tiled_record(in ck, elem);
+    if writes(op) {
+        record(inout ck, base, base_ty);
+    } else {
+        // A read of a named sequence is a shared loan of it.
+        if ck.ex(base).kind == E_NAME {
+            let set = ck.shared_view_args.try_set(w(base), true);
+        }
+        let _ = expr_lent(inout ck, base);
+    }
+    if ck.skip {
+        return hole;
+    }
+    let types = ex.m -% skipped;
+    if !columned(op) && types != 0 {
+        fail(
+            inout ck,
+            "E0207 TiledSeq::$n takes no type arguments",
+            w(name),
+            0,
+            0,
+            ex.start,
+            ex.end,
+        );
+    }
+    let want = operands(op);
+    let given = ex.n -% first;
+    if given != want {
+        fail(
+            inout ck,
+            "E0207 TiledSeq::$n expects $d argument(s), found $d",
+            w(name),
+            w(want),
+            w(given),
+            ex.start,
+            ex.end,
+        );
+        drain(inout ck, ex, first);
+        return hole;
+    }
+    match op {
+        TiledOp::TiledLen => named(inout ck, ck.ctx.world.k.u64_),
+        TiledOp::TiledTileCount => named(inout ck, ck.ctx.world.k.u64_),
+        TiledOp::TiledPush => {
+            check_realtime_allocation(inout ck, ex);
+            value_operand(inout ck, ex, first, elem);
+            ck.ctx.types.unit
+        },
+        TiledOp::TiledGet => {
+            if record_id != NONE32 && mode(in ck, elem) != TyMode::Copy {
+                fail(
+                    inout ck,
+                    "E1507 cannot copy '$t' out of TiledSeq::get because it is not Copy; read copy columns with col_get",
+                    w(elem),
+                    0,
+                    0,
+                    ex.start,
+                    ex.end,
+                );
+            }
+            index_operand(inout ck, ex, first);
+            elem
+        },
+        TiledOp::TiledSet => {
+            index_operand(inout ck, ex, first);
+            value_operand(inout ck, ex, add_one(first), elem);
+            ck.ctx.types.unit
+        },
+        TiledOp::TiledColGet => column_access(inout ck, ex, record_id, first, skipped, false),
+        TiledOp::TiledColSet => column_access(inout ck, ex, record_id, first, skipped, true),
+        TiledOp::TiledLoadTileVec => tile_load(inout ck, ex, record_id, first, skipped),
+        _ => hole,
+    }
+}
+
+fn add_one(value: u32) -> u32 {
+    n32(add(w(value), 1))
+}
+
+// The column and type of the field `column` of `record`, or NONE32 and an
+// error.
+fn known_column(inout ck: Ck, record_id: u32, column: u32, ex: Ex) -> u32 {
+    if record_id == NONE32 {
+        return NONE32;
+    }
+    let ty = column_type(in ck, record_id, column);
+    if ty == NONE32 {
+        let name = ck.ctx.world.adt(record_id).name;
+        fail(
+            inout ck,
+            "E0202 tiled struct '$n' has no field '$n'",
+            w(name),
+            w(column),
+            0,
+            ex.start,
+            ex.end,
+        );
+    }
+    ty
+}
+
+// `col_get[@c](i)` and `col_set[@c](i, value)`.
+fn column_access(
+    inout ck: Ck,
+    ex: Ex,
+    record_id: u32,
+    first: u32,
+    skipped: u32,
+    store: bool,
+) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let column = if ex.m -% skipped == 1 {
+        let targ = written(in ck, ex, skipped);
+        column_name(in ck, targ)
+    } else {
+        NONE32
+    };
+    let ty = if column == NONE32 {
+        error(
+            inout ck,
+            "E1508 'TiledSeq::col_get' and 'col_set' expect one column name [field]",
+            ex.start,
+            ex.end,
+        );
+        NONE32
+    } else {
+        known_column(inout ck, record_id, column, ex)
+    };
+    index_operand(inout ck, ex, first);
+    if store {
+        if ty == NONE32 {
+            let arg = actual_arg(in ck, ex, w(add_one(first)));
+            let _ = expr(inout ck, arg.expr);
+        } else {
+            value_operand(inout ck, ex, add_one(first), ty);
+        }
+        return ck.ctx.types.unit;
+    }
+    if ty == NONE32 {
+        return hole;
+    }
+    if mode(in ck, ty) != TyMode::Copy {
+        fail(
+            inout ck,
+            "E1507 column '$n' has non-Copy type $t and cannot be read with col_get",
+            w(column),
+            w(ty),
+            0,
+            ex.start,
+            ex.end,
+        );
+    }
+    ty
+}
+
+// Whether `name` is an ISA profile.
+fn profile(in ck: Ck, name: u32) -> bool {
+    is_qualified(in ck, name, "Baseline128")
+        || is_qualified(in ck, name, "Avx2")
+        || is_qualified(in ck, name, "Avx512")
+        || is_qualified(in ck, name, "Sve2")
+        || is_qualified(in ck, name, "Rvv1")
+}
+
+// `load_tile_vec[@c](tile)` and `load_tile_vec[P, @c](tile)`: one tile of a hot
+// column as a vector of the tile's width.
+fn tile_load(inout ck: Ck, ex: Ex, record_id: u32, first: u32, skipped: u32) -> u32 {
+    let hole = ck.ctx.types.infer;
+    let types = ex.m -% skipped;
+    let column = if types == 1 {
+        let targ = written(in ck, ex, skipped);
+        column_name(in ck, targ)
+    } else if types == 2 {
+        let targ = written(in ck, ex, add_one(skipped));
+        column_name(in ck, targ)
+    } else {
+        NONE32
+    };
+    if column == NONE32 {
+        error(
+            inout ck,
+            "E1508 load_tile_vec expects [field] or [Profile, field]",
+            ex.start,
+            ex.end,
+        );
+    } else if types == 2 {
+        let targ = written(in ck, ex, skipped);
+        let node = ck.ctx.types.node(targ);
+        if node.kind == TyKind::Named && !(node.n == 0 && profile(in ck, node.name)) {
+            fail(
+                inout ck,
+                "E1404 unknown ISA profile '$n' in load_tile_vec[$n, $n]",
+                w(node.name),
+                w(node.name),
+                w(column),
+                ex.start,
+                ex.end,
+            );
+        }
+    }
+    index_operand(inout ck, ex, first);
+    if column == NONE32 {
+        return hole;
+    }
+    let ty = known_column(inout ck, record_id, column, ex);
+    if ty == NONE32 {
+        return hole;
+    }
+    let adt = ck.ctx.world.adt(record_id);
+    ck.tile_loads.push(ex.start);
+    ck.tile_loads.push(ex.end);
+    ck.tile_loads.push(w(adt.name));
+    ck.tile_loads.push(w(column));
+    let node = ck.ctx.types.node(ty);
+    let width = w(adt.tile -% 1);
+    let vector = if node.kind == TyKind::Named && node.n == 0 {
+        tile_vector(inout ck, node.name, width)
+    } else {
+        NONE32
+    };
+    if vector == NONE32 {
+        fail(
+            inout ck,
+            "E1506 hot column '$n.$n' does not map to a 128-, 256-, or 512-bit Vec[T, N]",
+            w(adt.name),
+            w(column),
+            0,
+            ex.start,
+            ex.end,
+        );
+        help(inout ck, "choose a tile width and a column type whose product is a vector width");
+        return hole;
+    }
+    vector
+}

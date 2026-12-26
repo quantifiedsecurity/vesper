@@ -1,0 +1,178 @@
+// The checks of L0615 for code that a sequence method or `swap` writes in one
+// call.
+use @vesper/ast::{Ast, EX_BLOCK, EX_CALL, EX_FIELD, EX_LITERAL, EX_NAME, ExprNode};
+use @vesper/ast::{expr_at, list_at, list_len, none, pat_at, stmt_at};
+use @vesper/ast::generators::{EX_ASSIGN, EX_FOR, EX_INDEX, EX_RANGE, PAT_BIND, STMT_EXPR, STMT_LET};
+use @vesper/check-lower-input::lint_name_bytes;
+use @vesper/front::Tokens;
+use @vesper/lint::checks::{CheckedRule, ContainerMathCheck, check_id};
+
+use self::check_syntax::{constant_of, same_pure_tree, written_operator};
+use self::idioms::{IdiomFinding, add_finding, same_place_ast};
+
+const LENGTH: Str = "len";
+const SWAP_STATEMENTS: u64 = 3;
+
+pub fn manual_checks(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind == EX_BLOCK {
+        manual_swaps(in ast, in tokens, in bytes, e, fi, inout r#out);
+    } else if e.kind == EX_FOR && slice_fill(in ast, in tokens, in bytes, e) {
+        report(inout r#out, ContainerMathCheck::ManualSliceFill, fi, e);
+    }
+}
+
+// Whether two expressions name one place: names, fields and elements.
+fn same_element(in ast: Ast, x: u32, y: u32) -> bool {
+    let a = expr_at(in ast, x);
+    let b = expr_at(in ast, y);
+    if a.kind == EX_INDEX && b.kind == EX_INDEX {
+        same_place_ast(in ast, a.a, b.a) && same_pure_tree(in ast, a.b, b.b)
+    } else {
+        same_place_ast(in ast, x, y)
+    }
+}
+
+fn is_place(in ast: Ast, id: u32) -> bool {
+    let kind = expr_at(in ast, id).kind;
+    kind == EX_NAME || kind == EX_FIELD || kind == EX_INDEX
+}
+
+fn assignment(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], id: u32) -> Option[ExprNode] {
+    if id == none() {
+        return Option::None;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_ASSIGN
+        || !written_operator(
+            in tokens,
+            in bytes,
+            expr_at(in ast, e.b),
+            expr_at(in ast, e.c),
+            in "=",
+        )
+    {
+        return Option::None;
+    }
+    Option::Some(e)
+}
+
+// The expression of the statement at `i`, the tail counting as one more.
+fn expression_at(in ast: Ast, block: ExprNode, i: u64) -> u32 {
+    let count = list_len(in ast, block.a);
+    if i == count {
+        return block.b;
+    }
+    let stmt = stmt_at(in ast, list_at(in ast, block.a, i));
+    if stmt.kind == STMT_EXPR {
+        stmt.value
+    } else {
+        none()
+    }
+}
+
+// `let t = a; a = b; b = t;`
+fn manual_swaps(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    block: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let count = list_len(in ast, block.a);
+    let length = if block.b == none() { count } else { count +% 1 };
+    if length < SWAP_STATEMENTS {
+        return;
+    }
+    for i in 0..(length -% SWAP_STATEMENTS +% 1) {
+        let saved = stmt_at(in ast, list_at(in ast, block.a, i));
+        if saved.kind != STMT_LET || saved.value == none() || !is_place(in ast, saved.value) {
+            continue;
+        }
+        let pattern = pat_at(in ast, saved.pat);
+        if pattern.kind != PAT_BIND {
+            continue;
+        }
+        let writes = (
+            assignment(in ast, in tokens, in bytes, expression_at(in ast, block, i +% 1)),
+            assignment(in ast, in tokens, in bytes, expression_at(in ast, block, i +% 2)),
+        );
+        if let (Option::Some(first), Option::Some(second)) = writes {
+            let restored = expr_at(in ast, second.c);
+            if same_element(in ast, first.b, saved.value)
+                && same_element(in ast, second.b, first.c)
+                && !same_element(in ast, first.b, second.b)
+                && restored.kind == EX_NAME
+                && lint_name_bytes(in ast, restored.a)
+                    .as_slice()
+                    .eq(in lint_name_bytes(in ast, pattern.a).as_slice())
+            {
+                report(inout r#out, ContainerMathCheck::ManualSwap, fi, first);
+            }
+        }
+    }
+}
+
+// `for i in 0..s.len() { s[i] = v; }` with `v` the same at every index.
+fn slice_fill(in ast: Ast, in tokens: Tokens, in bytes: Slice[u8], e: ExprNode) -> bool {
+    let pattern = pat_at(in ast, e.a);
+    let range = expr_at(in ast, e.b);
+    if pattern.kind != PAT_BIND || range.kind != EX_RANGE || range.c != 0 {
+        return false;
+    }
+    if constant_of(in ast, range.a) != Option::Some(0) {
+        return false;
+    }
+    // `s.len()` is a call of the field `len` of `s`.
+    let length = expr_at(in ast, range.b);
+    if length.kind != EX_CALL || list_len(in ast, length.c) != 0 {
+        return false;
+    }
+    let callee = expr_at(in ast, length.a);
+    if callee.kind != EX_FIELD
+        || !lint_name_bytes(in ast, callee.b).as_slice().eq(in LENGTH.as_bytes())
+    {
+        return false;
+    }
+    let sequence = callee.a;
+    let body = expr_at(in ast, e.c);
+    if body.kind != EX_BLOCK {
+        return false;
+    }
+    let count = list_len(in ast, body.a);
+    let statements = if body.b == none() { count } else { count +% 1 };
+    if statements != 1 {
+        return false;
+    }
+    match assignment(in ast, in tokens, in bytes, expression_at(in ast, body, 0)) {
+        Option::Some(write) => stores_one_value(in ast, write, sequence, pattern.a),
+        Option::None => false,
+    }
+}
+
+// `sequence[counter] = v` with `v` a literal or a name other than the counter.
+fn stores_one_value(in ast: Ast, write: ExprNode, sequence: u32, counter: u32) -> bool {
+    let target = expr_at(in ast, write.b);
+    let value = expr_at(in ast, write.c);
+    let name = lint_name_bytes(in ast, counter);
+    let at_counter = target.kind == EX_INDEX
+        && same_place_ast(in ast, target.a, sequence)
+        && expr_at(in ast, target.b).kind == EX_NAME
+        && lint_name_bytes(in ast, expr_at(in ast, target.b).a).as_slice().eq(in name.as_slice());
+    let unchanging = value.kind == EX_LITERAL
+        || (value.kind == EX_NAME
+            && !lint_name_bytes(in ast, value.a).as_slice().eq(in name.as_slice()));
+    at_counter && unchanging
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, e: ExprNode) {
+    let code = check_id(CheckedRule::ContainerMath, slot);
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}

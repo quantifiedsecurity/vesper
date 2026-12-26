@@ -57,6 +57,7 @@ use self::ast::{
     PK_BIND,
     PK_CTOR,
     PK_LITERAL,
+    PK_RANGE,
     PK_TUPLE,
     PK_WILD,
     Q_AS_SLICE,
@@ -125,11 +126,13 @@ use self::build::{
     B_IMPLICIT,
     B_INSTANCE,
     D_DEF,
+    ELEMENT_ARRAY_LIMIT,
     K_DECREASING,
     K_DEF,
     K_MEASURED,
     K_PARTIAL,
     K_STRUCTURAL,
+    LONG_ARRAY_WRITE,
     MONAD_PARAM,
     OP_ADD,
     OP_BIT_AND,
@@ -180,6 +183,7 @@ use self::fn_input::{Fns, Sig, SlotAlias};
 use self::input::Measure;
 use self::loops::{MEASURE_CLOSE, MEASURE_OPEN, MEASURE_SPACE, put_measure_name};
 use self::tm::{
+    RangeBind,
     anonymous,
     app,
     app1,
@@ -233,6 +237,7 @@ use self::tm::{
     project,
     project_fixed,
     pure,
+    range_test,
     record,
     rooted2,
     sequence,
@@ -242,6 +247,7 @@ use self::tm::{
     unary,
     unit,
     update,
+    within,
 };
 use self::ty::{
     E_NONE,
@@ -276,10 +282,13 @@ const FUNCTION_SLOT_SEPARATOR: Str = ":";
 const HANDLER_SLOT_LABEL: u64 = 1;
 
 const NONE64: u64 = 18446744073709551615;
+// The names a range test binds, before their index.
+const RANGE_VALUE: Str = "$range";
 const WIDEN_PREFIX: Str = "widen_";
 const WRAPPING_PREFIX: Str = "wrapping_";
 const SATURATING_PREFIX: Str = "saturating$";
 
+const FALLIBLE_ELEMENT: Str = "Lean extraction does not support a fallible write of an array element";
 const INOUT_SLICE: Str = "Lean extraction writes an inout Slice argument back only into a ChunkSeq or a fixed array, a range of one, or a Slice parameter";
 const MUTABLE_VIEW_REFUSAL: Str = "Lean extraction only supports replacing a ChunkSeq element through a mutable view";
 const OPTION_SOME_CTOR: Str = "Option::Some";
@@ -336,6 +345,15 @@ pub copy struct InoutRange {
     arg: u64,
     lo: u32,
     hi: u32,
+}
+
+// An element of a fixed array that is written: the index expression that names
+// it and its segment in a place path, NONE32 until the expression is lowered.
+// The segment is the index in digits, or else the Lean local holding it, which
+// no field of a tuple spells.
+pub copy struct ElementPlace {
+    expr: u64,
+    segment: u32,
 }
 
 pub copy struct Cur {
@@ -488,6 +506,13 @@ pub struct G {
     // fuel companions (part 3c): symbol -> 1 for the recursive family
     family: ChunkSeq[u32],
     inout_ranges: ChunkSeq[InoutRange],
+    elements: ChunkSeq[ElementPlace],
+    // whether `pat` writes the pattern of a range test, and the names the
+    // test binds
+    testing_ranges: bool,
+    ranges: ChunkSeq[RangeBind],
+    // Spare rename lists for the range tests.
+    spare_renames: ChunkSeq[ChunkSeq[Rename]],
     // the binding ids of the function's parameters
     params_start: u64,
     params_end: u64,
@@ -529,6 +554,10 @@ pub fn gen_new() -> G {
         paths: ChunkSeq::new[u32](),
         family: ChunkSeq::new[u32](),
         inout_ranges: ChunkSeq::new[InoutRange](),
+        elements: ChunkSeq::new[ElementPlace](),
+        testing_ranges: false,
+        ranges: ChunkSeq::new[RangeBind](),
+        spare_renames: ChunkSeq::new[ChunkSeq[Rename]](),
         params_start: 0,
         params_end: 0,
         fuel: false,
@@ -563,6 +592,7 @@ impl G {
             conts,
             counter,
             current,
+            elements,
             index_pool,
             infos,
             inout_ranges,
@@ -577,6 +607,7 @@ impl G {
             params_end,
             params_start,
             paths,
+            ranges,
             scope,
             skip,
             unlabeled,
@@ -608,6 +639,8 @@ impl G {
         self.ca_start = 0;
         self.alias_written = false;
         self.inout_ranges.clear();
+        self.elements.clear();
+        self.ranges.clear();
         self.params_start = 0;
         self.params_end = 0;
         self.own_sync = false;
@@ -1357,7 +1390,11 @@ fn field_type(inout types: Types, in builder: B, in ctx: Y, ty: u32, field: u32)
     let node = types.node(ty);
     if node.kind == TyKind::Tuple {
         let index = parse_index(in builder, field);
-        if index == NONE64 || index >= w(node.n) {
+        // An index held in a local: every element of an array has one type.
+        if index == NONE64 && node.n > 0 {
+            return types.arg(ty, 0);
+        }
+        if index >= w(node.n) {
             return NONE32;
         }
         return types.arg(ty, index);
@@ -1656,20 +1693,105 @@ fn constructor(inout builder: B, in ctx: Y, ctor_sym: u32) -> T {
 
 // `Place::from_expr(expr_id)`: the root symbol (NONE32 when `expr_id` is not a place)
 // and the path in `path`.
-fn place_of(in ctx: Y, expr_id: u64, inout path: ChunkSeq[u32]) -> u32 {
+fn place_of(in ctx: Y, in gen: G, expr_id: u64, inout path: ChunkSeq[u32]) -> u32 {
     let kind = ctx.ast.kind(expr_id);
     if kind == X_NAME {
         return ctx.ast.xs(expr_id, 0);
     }
     if kind == X_FIELD {
-        let root = place_of(in ctx, ctx.ast.x(expr_id, 0), inout path);
+        let root = place_of(in ctx, in gen, ctx.ast.x(expr_id, 0), inout path);
         if root == NONE32 {
             return NONE32;
         }
         path.push(ctx.ast.xs(expr_id, 1));
         return root;
     }
+    if kind == X_INDEX {
+        let entry = element_of(in gen, expr_id);
+        let segment = match gen.elements.try_get(entry) {
+            Option::Some(element) => element.segment,
+            Option::None => NONE32,
+        };
+        if segment == NONE32 {
+            return NONE32;
+        }
+        let root = place_of(in ctx, in gen, ctx.ast.x(expr_id, 0), inout path);
+        if root == NONE32 {
+            return NONE32;
+        }
+        path.push(segment);
+        return root;
+    }
     NONE32
+}
+
+// The latest `elements` entry for index expression `expr_id`, or NONE64.
+fn element_of(in gen: G, expr_id: u64) -> u64 {
+    let mut i = gen.elements.len();
+    while i > 0 {
+        i = i -% 1;
+        match gen.elements.try_get(i) {
+            Option::Some(entry) => if entry.expr == expr_id {
+                return i;
+            },
+            Option::None => {},
+        }
+    }
+    NONE64
+}
+
+// Whether `expr_id` indexes a fixed array or a tuple by position.
+fn indexes_tuple(in types: Types, in ctx: Y, in gen: G, expr_id: u64) -> bool {
+    if ctx.ast.kind(expr_id) != X_INDEX {
+        return false;
+    }
+    let route = ctx.ast.x(expr_id, 2);
+    route != 1
+        && route != 4
+        && route != INDEX_INTERVAL
+        && is_tuple(in types, place_ty(in ctx, in gen, ctx.ast.x(expr_id, 0)))
+}
+
+// The path segment of index expression `index` into a tuple of `arity`
+// elements, whose lowered value is `value`.
+fn element_segment(
+    inout builder: B,
+    in ctx: Y,
+    inout gen: G,
+    index: u64,
+    arity: u64,
+    value: T,
+    inout r#out: ChunkSeq[T],
+) -> u32 {
+    if arity > ELEMENT_ARRAY_LIMIT {
+        builder.fail(in LONG_ARRAY_WRITE);
+    }
+    if ctx.ast.kind(index) == X_LITERAL
+        && ctx.ast.x(index, 0) == L_INT
+        && ctx.ast.x(index, 2) == 0
+        && ctx.ast.x(index, 1) < arity
+    {
+        return decimal_sym(inout builder, in "", ctx.ast.x(index, 1));
+    }
+    let position = temp(inout builder, inout gen);
+    let none = unit(inout builder);
+    let_local(inout builder, inout r#out, position, value, false, none, false);
+    position
+}
+
+// The element of the tuple `base` of `arity` values at the index in `position`.
+fn element_at(inout builder: B, base: T, position: u32, arity: u64) -> T {
+    let mut body = tuple_get(inout builder, base, arity -% 1, arity);
+    let mut i = arity -% 1;
+    while i > 0 {
+        i = i -% 1;
+        let index_ref = lref(inout builder, position);
+        let index_nat = nat_u64(inout builder, i);
+        let here = binary(inout builder, OP_BOOL_EQ, index_ref, index_nat);
+        let element = tuple_get(inout builder, base, i, arity);
+        body = ite(inout builder, here, element, body);
+    }
+    body
 }
 
 fn sym_at(in syms: ChunkSeq[u32], i: u64) -> u32 {
@@ -1693,6 +1815,8 @@ fn get_path(
         let index = parse_index(in builder, field_sym);
         if is_tuple(in types, current) && index != NONE64 {
             term = tuple_get(inout builder, term, index, types.arity(current));
+        } else if is_tuple(in types, current) {
+            term = element_at(inout builder, term, field_sym, types.arity(current));
         } else {
             term = project(inout builder, term, field_sym);
         }
@@ -1747,16 +1871,24 @@ fn set_path(
         value,
     );
     let index = parse_index(in builder, field_sym);
-    if is_tuple(in types, ty) && index != NONE64 {
+    if is_tuple(in types, ty) {
         let arity = types.arity(ty);
         let mut parts = empty();
         for j in 0..arity {
             if j == index {
                 parts.push(updated);
-            } else {
-                let element = tuple_get(inout builder, base, j, arity);
-                parts.push(element);
+                continue;
             }
+            let element = tuple_get(inout builder, base, j, arity);
+            if index != NONE64 {
+                parts.push(element);
+                continue;
+            }
+            let index_ref = lref(inout builder, field_sym);
+            let index_nat = nat_u64(inout builder, j);
+            let here = binary(inout builder, OP_BOOL_EQ, index_ref, index_nat);
+            let chosen = ite(inout builder, here, updated, element);
+            parts.push(chosen);
         }
         return tuple(inout builder, in parts);
     }
@@ -1958,8 +2090,16 @@ fn pat(
         );
     }
     let kind = ctx.ast.pkind(pat_id);
-    if kind == PK_WILD {
+    if kind == PK_WILD || (kind == PK_BIND && gen.testing_ranges) {
         return p_wild(inout builder);
+    }
+    if kind == PK_RANGE {
+        if !gen.testing_ranges {
+            return p_wild(inout builder);
+        }
+        let name = decimal_sym(inout builder, in RANGE_VALUE, gen.ranges.len());
+        gen.ranges.push(RangeBind { name, pattern: pat_id });
+        return p_bind(inout builder, name);
     }
     if kind == PK_BIND {
         let bind_name = ctx.ast.pxs(pat_id, 0);
@@ -2096,6 +2236,124 @@ fn pat(
         args.push(sub_pat);
     }
     p_ctor(inout builder, ctor_name, in args)
+}
+
+// Whether pattern `pat_id` is a range or holds one.
+fn holds_range(in ast: Ast, pat_id: u64) -> bool {
+    if ast.is_box(pat_id) {
+        return holds_range(in ast, ast.px(pat_id, 4));
+    }
+    let kind = ast.pkind(pat_id);
+    if kind == PK_TUPLE {
+        for i in 0..ast.px(pat_id, 0) {
+            if holds_range(in ast, ast.px(pat_id, inc(i))) {
+                return true;
+            }
+        }
+    } else if kind == PK_CTOR {
+        for i in 0..ast.px(pat_id, 2) {
+            if holds_range(in ast, ast.px(pat_id, add(4, i *% 2))) {
+                return true;
+            }
+        }
+    }
+    kind == PK_RANGE
+}
+
+// The literal that pattern `pat_id` matches, as a term.
+fn pattern_literal(inout builder: B, in types: Types, in ctx: Y, pat_id: u64) -> T {
+    literal(
+        inout builder,
+        in types,
+        ctx.ast.px(pat_id, 0),
+        ctx.ast.px(pat_id, 1),
+        ctx.ast.px(pat_id, 2),
+        0,
+        NONE32,
+    )
+}
+
+// The arms of match `expr_id` that hold a range, by pattern. When there are
+// any, `scrutinee` becomes the tuple of their tests and the value.
+fn range_tests(
+    inout builder: B,
+    in types: Types,
+    in ctx: Y,
+    inout gen: G,
+    expr_id: u64,
+    inout scrutinee: T,
+    inout r#out: ChunkSeq[T],
+) -> ChunkSeq[u64] {
+    let mut tested: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    for i in 0..ctx.ast.x(expr_id, 1) {
+        let pat_id = ctx.ast.x(expr_id, add(2, i *% 2));
+        if holds_range(in ctx.ast, pat_id) {
+            tested.push(pat_id);
+        }
+    }
+    if tested.is_empty() {
+        return tested;
+    }
+    // Each test reads the value, which is bound once.
+    let held = temp(inout builder, inout gen);
+    let none = unit(inout builder);
+    let_local(inout builder, inout r#out, held, scrutinee, false, none, false);
+    let mut parts = empty();
+    // A test binds no name, so `pat` leaves this empty.
+    let mut renames = take_vector[Rename](inout gen.spare_renames);
+    for k in 0..tested.len() {
+        let pat_id = u64_at(in tested, k);
+        gen.ranges.clear();
+        gen.testing_ranges = true;
+        let pattern = pat(inout builder, in types, in ctx, inout gen, pat_id, inout renames);
+        gen.testing_ranges = false;
+        let mut bounds = empty();
+        for j in 0..gen.ranges.len() {
+            let range = match gen.ranges.try_get(j) {
+                Option::Some(entry) => entry,
+                Option::None => RangeBind { name: NONE32, pattern: 0 },
+            };
+            let first_id = ctx.ast.px(range.pattern, 0);
+            let last_id = ctx.ast.px(range.pattern, 1);
+            let inclusive = ctx.ast.px(range.pattern, 2) != 0;
+            let bound_value = sref(inout builder, range.name);
+            let first = pattern_literal(inout builder, in types, in ctx, first_id);
+            let last = pattern_literal(inout builder, in types, in ctx, last_id);
+            let bound = within(inout builder, bound_value, first, last, inclusive);
+            bounds.push(bound);
+        }
+        let held_value = lref(inout builder, held);
+        let test = range_test(inout builder, held_value, pattern, in bounds);
+        parts.push(test);
+    }
+    return_vector[Rename](inout gen.spare_renames, sink renames);
+    let held_value = lref(inout builder, held);
+    parts.push(held_value);
+    scrutinee = tuple(inout builder, in parts);
+    tested
+}
+
+// The pattern of the arm with pattern `pat_id` over a scrutinee that
+// `range_tests` extended: its own test holds and the others may be either.
+fn tested_pattern(inout builder: B, in tested: ChunkSeq[u64], pat_id: u64, pattern: T) -> T {
+    if tested.is_empty() {
+        return pattern;
+    }
+    let mut parts = empty();
+    for k in 0..tested.len() {
+        if u64_at(in tested, k) == pat_id {
+            let mark = builder.at();
+            builder.w(P_BOOL);
+            builder.w(1);
+            let holds = builder.since(mark);
+            parts.push(holds);
+        } else {
+            let either = p_wild(inout builder);
+            parts.push(either);
+        }
+    }
+    parts.push(pattern);
+    p_tuple(inout builder, in parts)
 }
 
 // `declare_renamed(p, ty, renames, out)`.
@@ -2902,9 +3160,33 @@ fn assign_expr(
     let op = ctx.ast.xs(expr_id, 0);
     let place_id = ctx.ast.x(expr_id, 1);
     let value_id = ctx.ast.x(expr_id, 2);
+    // An array element's index is read before the value.
+    if indexes_tuple(in types, in ctx, in gen, place_id) {
+        if partial(in ctx, expr_id) || partial(in ctx, place_id) {
+            builder.fail(in FALLIBLE_ELEMENT);
+            return;
+        }
+        let index = ctx.ast.x(place_id, 1);
+        let arity = types.arity(place_ty(in ctx, in gen, ctx.ast.x(place_id, 0)));
+        let position = expr(inout builder, inout types, in ctx, inout gen, index, inout r#out);
+        let segment = element_segment(
+            inout builder,
+            in ctx,
+            inout gen,
+            index,
+            arity,
+            position,
+            inout r#out,
+        );
+        if builder.failed {
+            // The write would build terms quadratic in the arity.
+            return;
+        }
+        gen.elements.push(ElementPlace { expr: place_id, segment });
+    }
     let value = expr(inout builder, inout types, in ctx, inout gen, value_id, inout r#out);
     let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
-    let root = place_of(in ctx, place_id, inout path);
+    let root = place_of(in ctx, in gen, place_id, inout path);
     if root == NONE32 {
         builder.fail(in "assignment requires a place");
         return;
@@ -2912,7 +3194,8 @@ fn assign_expr(
     let mut new = value;
     if !op_is(in builder, op, in "=") {
         let old = place_term(inout builder, inout types, in ctx, in gen, root, in path);
-        let kind = int_kind(in builder, in types, type_of(in ctx, place_id));
+        let written = written_ty(in types, in ctx, in gen, place_id);
+        let kind = int_kind(in builder, in types, written);
         let head = op_head(inout builder, op);
         if partial(in ctx, expr_id) || overflow(in ctx, expr_id) {
             new = checked(
@@ -3412,7 +3695,16 @@ fn flow_match(
     if scrutinee_ty == NONE32 {
         scrutinee_ty = ctx.infer;
     }
-    let scrutinee = expr(inout builder, inout types, in ctx, inout gen, value, inout r#out);
+    let mut scrutinee = expr(inout builder, inout types, in ctx, inout gen, value, inout r#out);
+    let tested = range_tests(
+        inout builder,
+        in types,
+        in ctx,
+        inout gen,
+        expr_id,
+        inout scrutinee,
+        inout r#out,
+    );
     let n = ctx.ast.x(expr_id, 1);
     let mut arms = empty();
     for i in 0..n {
@@ -3444,7 +3736,8 @@ fn flow_match(
             inout frames,
             inout stmts,
         );
-        let match_arm = arm(inout builder, pattern, arm_body);
+        let arm_pattern = tested_pattern(inout builder, in tested, pat_id, pattern);
+        let match_arm = arm(inout builder, arm_pattern, arm_body);
         arms.push(match_arm);
         gen.scope.truncate(scope_len);
         gen.current.truncate(current_len);
@@ -3466,7 +3759,16 @@ fn match_expr(
     if scrutinee_ty == NONE32 {
         scrutinee_ty = ctx.infer;
     }
-    let scrutinee = expr(inout builder, inout types, in ctx, inout gen, value, inout r#out);
+    let mut scrutinee = expr(inout builder, inout types, in ctx, inout gen, value, inout r#out);
+    let tested = range_tests(
+        inout builder,
+        in types,
+        in ctx,
+        inout gen,
+        expr_id,
+        inout scrutinee,
+        inout r#out,
+    );
     let tmp = temp(inout builder, inout gen);
     let match_ty = type_of(in ctx, expr_id);
     let mut annotation = T { a: 0, n: 0 };
@@ -3496,7 +3798,8 @@ fn match_expr(
         let result = expr(inout builder, inout types, in ctx, inout gen, body, inout stmts);
         let pure_result = pure(inout builder, result);
         let arm_body = sequence(inout builder, in stmts, pure_result);
-        let match_arm = arm(inout builder, pattern, arm_body);
+        let arm_pattern = tested_pattern(inout builder, in tested, pat_id, pattern);
+        let match_arm = arm(inout builder, arm_pattern, arm_body);
         arms.push(match_arm);
         gen.scope.truncate(scope_len);
         gen.current.truncate(current_len);
@@ -3594,6 +3897,43 @@ fn index_expr(
         in two(base, index).as_slice(),
         inout r#out,
     );
+    // An element lent `inout` keeps its index for the write-back.
+    let lent_element = element_of(in gen, expr_id);
+    if lent_element != NONE64 {
+        if partial(in ctx, expr_id) {
+            builder.fail(in FALLIBLE_ELEMENT);
+            return unit(inout builder);
+        }
+        let segment = element_segment(
+            inout builder,
+            in ctx,
+            inout gen,
+            index,
+            n,
+            get(in values, 1),
+            inout r#out,
+        );
+        if builder.failed {
+            return unit(inout builder);
+        }
+        let stored = gen.elements.try_set(lent_element, ElementPlace { expr: expr_id, segment });
+        let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
+        path.push(segment);
+        let element = get_path(
+            inout builder,
+            inout types,
+            in ctx,
+            get(in values, 0),
+            base_ty,
+            in path,
+            0,
+        );
+        return_vector[u32](inout builder.work.ids, sink path);
+        let held = temp(inout builder, inout gen);
+        let none = unit(inout builder);
+        let_local(inout builder, inout r#out, held, element, false, none, false);
+        return lref(inout builder, held);
+    }
     if builder.failed {
         // The first error is the output; the selection chain is quadratic
         // in the arity, so do not build it.
@@ -3683,6 +4023,18 @@ fn place_ty(in ctx: Y, in gen: G, place: u64) -> u32 {
     }
 }
 
+// The type of the value at `place`. The checker records no type for an array
+// element that is written, so that comes from the array's type.
+fn written_ty(in types: Types, in ctx: Y, in gen: G, place: u64) -> u32 {
+    if indexes_tuple(in types, in ctx, in gen, place) {
+        let base = written_ty(in types, in ctx, in gen, ctx.ast.x(place, 0));
+        if base != NONE32 && is_tuple(in types, base) {
+            return types.arg(base, 0);
+        }
+    }
+    place_ty(in ctx, in gen, place)
+}
+
 // The place the `inout` argument `arg` writes: the base of a range.
 fn lent_place(in ctx: Y, in gen: G, arg: u64) -> u64 {
     if inout_range(in gen, arg) != NONE64 {
@@ -3692,9 +4044,10 @@ fn lent_place(in ctx: Y, in gen: G, arg: u64) -> u64 {
     }
 }
 
-// Records the arguments of call `expr_id` that lend a range `inout`, so that
-// lowering them keeps the bounds for the write-back.
-fn mark_inout_ranges(in ctx: Y, inout gen.{inout_ranges}: G, expr_id: u64) {
+// Records the arguments of call `expr_id` that lend a range or an element
+// `inout`, so that lowering them keeps the bounds or the index for the
+// write-back.
+fn mark_inout_ranges(in ctx: Y, inout gen.{elements, inout_ranges}: G, expr_id: u64) {
     if ctx.ast.kind(expr_id) != X_CALL {
         return;
     }
@@ -3703,11 +4056,12 @@ fn mark_inout_ranges(in ctx: Y, inout gen.{inout_ranges}: G, expr_id: u64) {
         let entry = add(CALL_ARGS_AT, i *% CALL_ARG_STRIDE);
         let pass = ctx.ast.x(expr_id, entry);
         let arg = ctx.ast.x(expr_id, inc(entry));
-        if pass == widen_u64(TyPass::Inout)
-            && ctx.ast.kind(arg) == X_INDEX
-            && ctx.ast.x(arg, 2) == INDEX_INTERVAL
-        {
-            gen.inout_ranges.push(InoutRange { arg, lo: NONE32, hi: NONE32 });
+        if pass == widen_u64(TyPass::Inout) && ctx.ast.kind(arg) == X_INDEX {
+            if ctx.ast.x(arg, 2) == INDEX_INTERVAL {
+                gen.inout_ranges.push(InoutRange { arg, lo: NONE32, hi: NONE32 });
+            } else {
+                gen.elements.push(ElementPlace { expr: arg, segment: NONE32 });
+            }
         }
     }
 }
@@ -3995,7 +4349,7 @@ fn seq_update(
     inout r#out: ChunkSeq[T],
 ) {
     let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
-    let root = place_of(in ctx, recv, inout path);
+    let root = place_of(in ctx, in gen, recv, inout path);
     if root == NONE32 {
         builder.fail(in "a mutable Lean ChunkSeq receiver requires a place");
         return;
@@ -4496,7 +4850,7 @@ fn call(
                 let root = if place_id == NONE {
                     NONE32
                 } else {
-                    place_of(in ctx, place_id, inout path)
+                    place_of(in ctx, in gen, place_id, inout path)
                 };
                 if root == NONE32 {
                     builder.fail(in "mutable TiledSeq argument requires a place");
@@ -5568,7 +5922,7 @@ fn assign_states(
         let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
         let lent = inout_range(in gen, borrowed.arg);
         let place = lent_place(in ctx, in gen, borrowed.arg);
-        let root = place_of(in ctx, place, inout path);
+        let root = place_of(in ctx, in gen, place, inout path);
         if root == NONE32 {
             builder.fail(in "a mutable Lean argument requires a place");
             return;
@@ -5769,7 +6123,7 @@ fn callee_sync(
     for i in 0..states.len() {
         let borrowed = st_at(in states.as_slice(), i);
         let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
-        let root = place_of(in ctx, lent_place(in ctx, in gen, borrowed.arg), inout path);
+        let root = place_of(in ctx, in gen, lent_place(in ctx, in gen, borrowed.arg), inout path);
         if root == NONE32 {
             builder.fail(in "a mutable Lean argument requires a place");
             return no_t();
@@ -5959,7 +6313,7 @@ fn perform_op(
             let i = gen.ix(add(info.aliased_start, k));
             let arg = args.try_get(i).unwrap_or(0);
             let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
-            let root = place_of(in ctx, arg, inout path);
+            let root = place_of(in ctx, in gen, arg, inout path);
             let local_index = if root == NONE32 {
                 NONE64
             } else {
@@ -6493,7 +6847,7 @@ fn pattern_paths(
             );
             return_vector[u32](inout builder.work.ids, sink next);
         }
-    } else if kind == PK_LITERAL {
+    } else if kind == PK_LITERAL || kind == PK_RANGE {
         builder.fail(
             in "Lean extraction requires irrefutable patterns for borrowed operation arguments"
         );

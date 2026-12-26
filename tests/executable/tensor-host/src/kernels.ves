@@ -6,6 +6,7 @@ use @vesper/tensor::attention::{AttentionMode, AttentionShape};
 use @vesper/tensor::error::{KvError, TensorError};
 use @vesper/tensor::kernels::{ByteElements, axpy, axpy_bytes, dot, dot_bytes};
 use @vesper/tensor::kv::{KvConfig, KvFormat, KvPool, Sequence, new_pool};
+use @vesper/tensor::math::expf;
 use @vesper/tensor::matrix::{
     DotAcc,
     Kernel,
@@ -16,11 +17,12 @@ use @vesper/tensor::matrix::{
     dot_chunk,
     dot_finish,
     dot_zero,
+    matmul_buffer,
     matrix_f32,
     matrix_from_file,
 };
 use @vesper/tensor::num::{encode_bf16, u64_zero};
-use @vesper/tensor::ops::{silu, swiglu_matvec};
+use @vesper/tensor::ops::{silu, softmax, swiglu_matvec};
 
 const TAG_KERNEL: u8 = 75;
 const TAG_MATRIX: u8 = 77;
@@ -441,6 +443,20 @@ fn all_products(
         inout buf,
     );
     let mut ok = true;
+    // With room for whole rows, the batch sums several rows at a time.
+    let mut wide = zeros(BATCH * rows);
+    let mut whole = matmul_buffer(cols);
+    m.matmul(
+        in file,
+        kernel,
+        in xs,
+        inout wide[0..BATCH * rows],
+        inout accs[0..BATCH],
+        inout whole,
+    );
+    if !same_bits(in wide.as_slice(), in batched.as_slice()) {
+        ok = false;
+    }
     for t in u64_zero()..BATCH {
         let x = xs[t * cols..(t + 1) * cols];
         let mut single = zeros(rows);
@@ -834,6 +850,217 @@ fn attention(in text: Slice[u8], inout at: u64) -> u64
     failed
 }
 
+// Attention reads a page's keys and values with kernels that take several
+// tokens or four elements together. Head widths and token counts on both sides
+// of those groups give the bits of the schedules written out one product at a
+// time.
+const PAGE: u64 = 16;
+const WIDTHS: u64 = 6;
+const HELD: u64 = 9;
+
+fn width_of(index: u64) -> u64 {
+    match index {
+        0 => 2,
+        1 => 6,
+        2 => 8,
+        3 => 10,
+        4 => 16,
+        _ => 18
+    }
+}
+
+fn held_of(index: u64) -> u64 {
+    if index < 7 {
+        return index +% 1;
+    }
+    if index == 7 {
+        PAGE +% 1
+    } else {
+        2 *% PAGE +% 3
+    }
+}
+
+// The two-pass output of one head: `keys` and `values` hold one head per token.
+fn expected_two_pass(
+    in q: Slice[f32],
+    in keys: Slice[f32],
+    in values: Slice[f32],
+    held: u64,
+    kernel: Kernel,
+) -> ChunkSeq[f32] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let width = q.len();
+    let scale = sqrt(nearest_f32(width));
+    let mut scores = zeros(held);
+    for t in u64_zero()..held {
+        scores.set(t, dot(kernel, in q, in keys[t * width..(t + 1) * width]) / scale);
+    }
+    softmax(inout scores[0..held]);
+    let mut sums = zeros(width);
+    for t in u64_zero()..held {
+        for i in u64_zero()..width {
+            sums.set(i, sums[i] + scores[t] * values[t * width + i]);
+        }
+    }
+    sums
+}
+
+// The online output of one head, page by page.
+fn expected_online(
+    in q: Slice[f32],
+    in keys: Slice[f32],
+    in values: Slice[f32],
+    held: u64,
+    kernel: Kernel,
+) -> ChunkSeq[f32] eff [Fail[ArithOverflow], Fail[RuntimeError], Fail[TensorError]] {
+    let width = q.len();
+    let scale = sqrt(nearest_f32(width));
+    let mut sums = zeros(width);
+    let mut max: f32 = 0.0;
+    let mut sum: f32 = 0.0;
+    let mut start: u64 = 0;
+    while start < held {
+        let end = if held - start < PAGE {
+            held
+        } else {
+            start + PAGE
+        };
+        let mut scores = zeros(PAGE);
+        let mut block_max: f32 = 0.0;
+        for t in start..end {
+            let d = dot(kernel, in q, in keys[t * width..(t + 1) * width]) / scale;
+            scores.set(t - start, d);
+            if t == start || d > block_max {
+                block_max = d;
+            }
+        }
+        if start == 0 || block_max > max {
+            // The first page starts from empty sums, so there is nothing to rescale.
+            let rescale: f32 = if start == 0 {
+                0.0
+            } else {
+                expf(max - block_max)
+            };
+            sum = sum * rescale;
+            for i in u64_zero()..width {
+                sums.set(i, sums[i] * rescale);
+            }
+            max = block_max;
+        }
+        for t in start..end {
+            let weight = expf(scores[t - start] - max);
+            sum = sum + weight;
+            for i in u64_zero()..width {
+                sums.set(i, sums[i] + weight * values[t * width + i]);
+            }
+        }
+        start = end;
+    }
+    for i in u64_zero()..width {
+        sums.set(i, sums[i] / sum);
+    }
+    sums
+}
+
+fn attention_shape_case(inout rng: Rng, width: u64, held: u64) -> u64
+    eff [
+        Ffi[tensor_host],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[KvError],
+        Fail[TensorError]
+    ] {
+    let config = KvConfig {
+        heads: 1,
+        head_dim: width,
+        pages: PAGES,
+        max_sequences: 1,
+        max_tokens_per_sequence: SEQUENCE_TOKENS,
+        max_bytes: POOL_BYTES,
+    };
+    let mut pool = new_pool(config, KvFormat::KvF32);
+    let sequence = pool.begin();
+    let keys = rng.vector(held * width, 1.0);
+    let values = rng.vector(held * width, 1.0);
+    for t in u64_zero()..held {
+        pool.append_f32(
+            in sequence,
+            t,
+            in keys[t * width..(t + 1) * width],
+            in values[t * width..(t + 1) * width],
+        );
+    }
+    let query = rng.vector(width, 1.0);
+    let shape = AttentionShape { query_heads: 1, kv_heads: 1, head_dim: width };
+    let mut failed: u64 = 0;
+    for schedule in 0..2 {
+        let online = schedule == 1;
+        let mode = if online {
+            AttentionMode::AttentionOnline
+        } else {
+            AttentionMode::AttentionTwoPass
+        };
+        for k in 0..2 {
+            let kernel = if k == 0 {
+                Kernel::ScalarKernel
+            } else {
+                Kernel::LaneKernel
+            };
+            let mut scores = zeros(held);
+            let mut sums = zeros(width);
+            pool.attend_with(
+                in sequence,
+                shape,
+                in query.as_slice(),
+                inout scores[0..held],
+                inout sums[0..width],
+                mode,
+                kernel,
+                Option::None,
+            );
+            let expected = if online {
+                expected_online(
+                    in query.as_slice(),
+                    in keys.as_slice(),
+                    in values.as_slice(),
+                    held,
+                    kernel,
+                )
+            } else {
+                expected_two_pass(
+                    in query.as_slice(),
+                    in keys.as_slice(),
+                    in values.as_slice(),
+                    held,
+                    kernel,
+                )
+            };
+            failed = failed
+                + check(same_bits(in sums.as_slice(), in expected.as_slice()), "attention shape");
+        }
+    }
+    failed + drop_sequence(inout pool, sink sequence)
+}
+
+fn attention_shapes() -> u64
+    eff [
+        Ffi[tensor_host],
+        Ffi[StdFs],
+        Fail[ArithOverflow],
+        Fail[RuntimeError],
+        Fail[KvError],
+        Fail[TensorError]
+    ] {
+    let mut failed: u64 = 0;
+    let mut rng = Rng { state: 41 };
+    for i in u64_zero()..WIDTHS {
+        for j in u64_zero()..HELD {
+            failed = failed + attention_shape_case(inout rng, width_of(i), held_of(j));
+        }
+    }
+    failed
+}
+
 fn run_kernels(in text: Slice[u8]) -> u64
     eff [
         Ffi[tensor_host],
@@ -853,6 +1080,7 @@ fn run_kernels(in text: Slice[u8]) -> u64
     failed = failed + fp32_shapes();
     failed = failed + decoded_shapes();
     failed = failed + attention(in text, inout at);
+    failed = failed + attention_shapes();
     failed
 }
 

@@ -1,0 +1,78 @@
+// The checks of L0601 `tautological_or_identical_op`.
+use @vesper/ast::{Ast, EX_BINARY, ExprNode, expr_at, none};
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/lint::checks::{CheckedRule, TautologyCheck, check_id};
+
+use self::check_syntax::{unit_literal, written_operator};
+use self::idioms::{
+    EX_ASSIGN,
+    IdiomFinding,
+    add_finding,
+    exact_integer,
+    is_zero_literal,
+    same_place_ast,
+};
+
+pub fn tautology_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind == EX_ASSIGN {
+        if same_place_ast(in ast, e.b, e.c)
+            && written_operator(
+                in tokens,
+                in bytes,
+                expr_at(in ast, e.b),
+                expr_at(in ast, e.c),
+                in "=",
+            )
+        {
+            report(inout r#out, TautologyCheck::SelfAssignment, fi, e);
+        }
+    } else if e.kind == EX_BINARY {
+        let ty = world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end));
+        if ty == none() || !exact_integer(in world.l, ty) {
+            return;
+        }
+        let op = lint_name_bytes(in ast, e.a);
+        let left = expr_at(in ast, e.b);
+        let right = expr_at(in ast, e.c);
+        let zero_left = is_zero_literal(in ast, e.b);
+        let zero_either = zero_left || is_zero_literal(in ast, e.c);
+        let erases = (zero_either
+            && (writes(in tokens, in bytes, left, right, in op.as_slice(), in "*")
+                || writes(in tokens, in bytes, left, right, in op.as_slice(), in "*%")
+                || writes(in tokens, in bytes, left, right, in op.as_slice(), in "*|")
+                || writes(in tokens, in bytes, left, right, in op.as_slice(), in "&")))
+            || (zero_left && writes(in tokens, in bytes, left, right, in op.as_slice(), in "/"));
+        if erases {
+            report(inout r#out, TautologyCheck::ErasingOp, fi, e);
+        } else if unit_literal(in ast, e.c)
+            && writes(in tokens, in bytes, left, right, in op.as_slice(), in "%")
+        {
+            report(inout r#out, TautologyCheck::ModuloOne, fi, e);
+        }
+    }
+}
+
+fn writes(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    left: ExprNode,
+    right: ExprNode,
+    in op: Slice[u8],
+    in wanted: Str,
+) -> bool {
+    op.eq(in wanted.as_bytes()) && written_operator(in tokens, in bytes, left, right, in wanted)
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, e: ExprNode) {
+    let code = check_id(CheckedRule::Tautology, slot);
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}

@@ -110,6 +110,10 @@ const CLOSURE_PREFIX_LEN: u64 = 9;
 // The name prefix of a handler clause's body function.
 const CLAUSE_PREFIX: Str = "$handler_clause_";
 const CLAUSE_PREFIX_LEN: u64 = 16;
+// An `Op::Handle`'s operands before its alias count, and the words of each
+// alias and move pair.
+const HANDLE_HEADER_WORDS: u64 = 3;
+const HANDLE_PAIR_WORDS: u64 = 2;
 // The separator of a nested name's span numbers.
 const UNDERSCORE: u8 = 95;
 const ASCII_ZERO: u64 = 48;
@@ -2808,6 +2812,7 @@ pub fn fail_exit_drops(
     let f = p.function(fi);
     let mut cx = cx_new(fi, f);
     header_words(in p, f, inout cx);
+    lend_clause_captures(in p, in names, cx.f.name, in cx.pn_, in cx.ps0, in cx.ps1, inout cx.pp);
     // Never free a closure capture for which ownership cannot be established.
     if lending == Lending::Unknown && lent_risk(inout t, in names, in wd, inout dx, in cx) {
         return false;
@@ -2895,6 +2900,93 @@ fn lend_nested_captures(
             let ok = passes.try_set(i, TyPass::In);
         }
     }
+}
+
+// Lends a handler clause the captures its handler does not move: the enclosing
+// function keeps those and releases them, so the clause must not. The handler
+// is the smallest `Handle` whose span holds the body the clause is named for.
+fn lend_clause_captures(
+    in p: Program,
+    in names: Names,
+    name: u32,
+    in params: ChunkSeq[u32],
+    in starts: ChunkSeq[u64],
+    in ends: ChunkSeq[u64],
+    inout passes: ChunkSeq[u8],
+) {
+    if !names.has_prefix(name, in CLAUSE_PREFIX.as_bytes()) {
+        return;
+    }
+    let start = number_at(in names, name, CLAUSE_PREFIX_LEN);
+    if !start.ok {
+        return;
+    }
+    let end = number_at(in names, name, inc(start.next));
+    if !end.ok {
+        return;
+    }
+    let handler = enclosing_handle(in p, start.value, end.value);
+    if handler == NONE64 {
+        return;
+    }
+    let moved = handler_moves(in p, handler);
+    for i in 0..params.len() {
+        if u8_at(in passes, i) == TyPass::Sink
+            && u64_at(in starts, i) <= start.value
+            && u64_at(in ends, i) >= end.value
+            && !has32(in moved, u32_at(in params, i))
+        {
+            let ok = passes.try_set(i, TyPass::In);
+        }
+    }
+}
+
+// The smallest `Handle` instruction whose span holds `start..end`, or NONE64.
+fn enclosing_handle(in p: Program, start: u64, end: u64) -> u64 {
+    let mut found = NONE64;
+    let mut width = NONE64;
+    for fi in 0..p.fn_count() {
+        let f = p.function(fi);
+        for bi in 0..f.bc {
+            let block = p.block(add(f.b0, bi));
+            for k in 0..block.ic {
+                let x = add(block.i0, k);
+                let inst = p.inst(x);
+                if inst.op == Op::Handle
+                    && inst.s0 <= start
+                    && inst.s1 >= end
+                    && inst.s1 -% inst.s0 < width
+                {
+                    found = x;
+                    width = inst.s1 -% inst.s0;
+                }
+            }
+        }
+    }
+    found
+}
+
+// The names the `Handle` instruction `x` moves into its handler, as a clause
+// spells them. Its operands are whether it has a state, the state, a pool,
+// the aliases as (name, local) pairs and the moves as (local, path) pairs.
+fn handler_moves(in p: Program, x: u64) -> ChunkSeq[u32] {
+    let mut moved = ChunkSeq::new[u32]();
+    let count_at = add(p.inst(x).a, HANDLE_HEADER_WORDS);
+    let aliases = p.op(count_at);
+    let first_alias = inc(count_at);
+    let moves_at = add(first_alias, aliases *% HANDLE_PAIR_WORDS);
+    let moves = p.op(moves_at);
+    for k in 0..moves {
+        let root = p.op(add(inc(moves_at), k *% HANDLE_PAIR_WORDS));
+        moved.push(n32(root));
+        for i in 0..aliases {
+            let pair = add(first_alias, i *% HANDLE_PAIR_WORDS);
+            if p.op(inc(pair)) == root {
+                moved.push(n32(p.op(pair)));
+            }
+        }
+    }
+    moved
 }
 
 // The releases of function `fi`'s handles (the `.vsys` types named in
@@ -3281,6 +3373,15 @@ fn elaborate(
         }
         let mut cx = cx_new(fi, f);
         header_words(in p, f, inout cx);
+        lend_clause_captures(
+            in p,
+            in names,
+            cx.f.name,
+            in cx.pn_,
+            in cx.ps0,
+            in cx.ps1,
+            inout cx.pp,
+        );
         match uses.try_get(fi) {
             Option::Some(u) => {
                 if u.lending == Lending::Lent {

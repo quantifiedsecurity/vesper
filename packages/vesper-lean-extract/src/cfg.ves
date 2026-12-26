@@ -22,10 +22,14 @@ use @vesper/check-data::types::{
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at, w};
 use @vesper/check-data::world::World;
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program};
-use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
+use @vesper/place-ir::codes::{Lit, Op, Pat, RANGE_BODY_WORDS, Term};
 use self::build::{ARITH_OVERFLOW_TYPE, RUNTIME_ERROR_TYPE};
 use self::fn_input::{Fns, Sig};
 
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+// The first byte of an indexed assignment's operator, `[]=`.
+pub const OPEN_BRACKET: u8 = 91;
 pub const NONE32: u32 = 4294967295;
 pub const NONE64: u64 = 18446744073709551615;
 const GENERATOR_NEXT_SUFFIX: Str = "::next";
@@ -314,6 +318,8 @@ pub fn pattern_end(in program: Program, at: u64) -> u64 {
             k = pattern_end(in program, inc(k));
         }
         k
+    } else if kind == Pat::Range {
+        add(payload, RANGE_BODY_WORDS)
     } else {
         payload
     }
@@ -932,6 +938,45 @@ fn lends_without_place(in program: Program, in fns: Fns, inst: InstRow) -> bool 
     false
 }
 
+// Whether `name`, a segment of a place path, is the index of an array or tuple
+// element. A field name starts with no digit.
+fn spells_index(in names: Names, name: u32) -> bool {
+    names.size(name) > 0 && names.byte(name, 0) >= DIGIT_ZERO && names.byte(name, 0) <= DIGIT_NINE
+}
+
+// Whether the instruction indexes a fixed array.
+fn indexes_array(in program: Program, in types: Types, in func: Fun, inst: InstRow) -> bool {
+    let base = func.value_ty(program.op(inst.a));
+    base != NONE32 && types.node(base).kind == TyKind::Tuple
+}
+
+// Whether the instruction writes an array element: an indexed assignment, or a
+// call that lends one `inout`. In a function without blocks the structured
+// extractor rebuilds the tuple.
+fn writes_element(in program: Program, in names: Names, inst: InstRow) -> bool {
+    if inst.op == Op::Write {
+        let op = n32(program.op(inc(inst.a)));
+        return names.size(op) > 0 && names.byte(op, 0) == OPEN_BRACKET;
+    }
+    if inst.op != Op::Call {
+        return false;
+    }
+    let args_at = inc(inst.a);
+    for k in 0..program.op(args_at) {
+        let arg = arg_at(args_at, k);
+        if program.op(arg) != TyPass::Inout || program.op(add(arg, ARG_ROOT)) == 0 {
+            continue;
+        }
+        let path = program.op(add(arg, ARG_PATH));
+        for i in 0..program.path(path).n {
+            if spells_index(in names, program.path_name(path, i)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn takes(
     in program: Program,
     in names: Names,
@@ -958,7 +1003,9 @@ pub fn takes(
         let block = func.block(in program, block_index);
         for inst_index in 0..block.ic {
             let inst = program.inst(add(block.i0, inst_index));
-            if inst.op == Op::Call && lends_without_place(in program, in fns, inst) {
+            if (inst.op == Op::Call && lends_without_place(in program, in fns, inst))
+                || (!needs_blocks && writes_element(in program, in names, inst))
+            {
                 return false;
             }
             let failure = instruction_failure(
@@ -1021,7 +1068,8 @@ pub fn takes(
                 return false;
             }
             if inst.op == Op::Handle
-                || inst.op == Op::Index
+                || (inst.op == Op::Index
+                    && !(needs_blocks && indexes_array(in program, in types, in func, inst)))
                 || (inst.op == Op::Closure && monadic)
                 || (inst.op == Op::Indirect && monadic && !generator)
                 || (inst.op == Op::Seq

@@ -33,7 +33,15 @@ use self::index_binders::generic_name;
 use self::modal_builtins::{definitely_contended, destination, operand};
 use self::modal_flow::visit;
 use self::modal_projection::constructor;
-use self::modal_resolve::{bound_fn, check_arguments, resolve};
+use self::modal_resolve::{
+    beyond_shape,
+    bound_fn,
+    callee_fn,
+    check_arguments,
+    is_self_name,
+    receiver_bounds,
+    resolve,
+};
 use self::modal_rows::{generic_result, generic_signature, generic_source};
 use self::modal_signatures::{contract, signature_error, typed_contract};
 use self::modal_state::{
@@ -148,19 +156,6 @@ fn signature_type(in a: Ast, ty: u32, generics: u32) -> u32 {
     id
 }
 
-fn impl_generics(in a: Ast, id: u32) -> u32 {
-    for i in 0..a.impls.len() {
-        if let Option::Some(item) = a.impls.at(i) {
-            for j in 0..list_len(in a, item.methods) {
-                if list_at(in a, item.methods, j) == id {
-                    return item.generics;
-                }
-            }
-        }
-    }
-    none()
-}
-
 pub fn call(
     in a: Ast,
     in g: ChunkSeq[u64],
@@ -178,14 +173,11 @@ pub fn call(
     let seal = name != none() && name == symbol(in a, SEAL);
     let open = name != none() && name == symbol(in a, OPEN);
     let (id, receiver, indirect) = resolve(in a, in g, inout s, e, ghost, seal || open);
-    let mut f = bound_fn(in a, id);
-    if id != none() && list_len(in a, f.generics) == 0 {
-        // A method without its own parameters is generic in its `impl`'s.
-        let owner = impl_generics(in a, id);
-        if owner != none() {
-            f.generics = owner;
-        }
-    }
+    let mut f = callee_fn(in a, id);
+    // Whether `f` is generic only in the parameters of its `impl`.
+    let adopted = id != none()
+        && list_len(in a, fn_node(in a, id).generics) == 0
+        && list_len(in a, f.generics) != 0;
     if id == none() {
         // A function type or closure is written in the caller's scope, so its
         // parameter types name the caller's type parameters and bounds.
@@ -320,11 +312,18 @@ pub fn call(
         }
         // `self` is typed as the bare owner, so in a generic `impl` it names no
         // parameter even though it is the impl's instance: no concrete defaults.
-        let required = if self_arg && list_len(in a, f.generics) != 0 {
+        let mut required = if self_arg && list_len(in a, f.generics) != 0 {
             annotation(in a, p.ty)
         } else {
             requirements(in a, in g, f, p.ty)
         };
+        if adopted {
+            let head = type_name(in a, base_type(in a, p.ty));
+            required = beyond_shape(in a, in g, head, required);
+        }
+        if self_arg || is_self_name(in a, p.name) {
+            required = required | receiver_bounds(in a, in g, id, f.name);
+        }
         let layout = modal_bits();
         let moved = pass == TyPass::Sink;
         let formal = if moved && (v.bits & layout.lifo) != 0 {

@@ -1,0 +1,136 @@
+//! Releases the temporaries an early `?` abandons, and the sequences that are
+//! viewed without a name. `main` answers 0 when every case gives the value it
+//! should.
+
+const ROUNDS: u64 = 50;
+const LONG: u64 = 100;
+const SHORT: u64 = 3;
+// What a failed case counts as.
+const FAILED: u64 = 1000;
+// The sum over `ROUNDS` rounds of every case, succeeding and failing.
+const EXPECTED_TOTAL: u64 = 128750;
+
+struct Two {
+    a: ChunkSeq[u8],
+    b: u64,
+}
+
+// A value that holds a box as well as a sequence.
+struct Boxed {
+    items: ChunkSeq[u8],
+    tail: Box[u64],
+}
+
+enum Either {
+    Plain(ChunkSeq[u8]),
+    Deep(Box[u64]),
+}
+
+fn fresh(n: u64) -> ChunkSeq[u8] {
+    let mut s = ChunkSeq::new[u8]();
+    s.resize(n, 7);
+    s
+}
+
+fn later(c: u64) -> Result[u64, u64] {
+    if c == 0 {
+        Result::Err(1)
+    } else {
+        Result::Ok(c)
+    }
+}
+
+// `two` and `both` consume their temporaries, which is what the cases test.
+@allow(overly_restrictive_mode)
+fn two(sink a: ChunkSeq[u8], b: u64) -> u64 {
+    a.len() +% b
+}
+
+@allow(overly_restrictive_mode)
+fn both(sink a: ChunkSeq[u8], sink b: ChunkSeq[u8]) -> u64 {
+    a.len() +% b.len()
+}
+
+// A `Slice` parameter would borrow a view rather than the temporary.
+@allow(overowned_view_parameter)
+fn look(in a: ChunkSeq[u8], b: u64) -> u64 {
+    a.len() +% b
+}
+
+fn text(c: u64) -> Result[ChunkSeq[u8], u64] {
+    if c == 0 {
+        Result::Err(1)
+    } else {
+        Result::Ok(fresh(c))
+    }
+}
+
+// Each temporary is pending when the `?` after it returns.
+fn operands(c: u64) -> Result[u64, u64] {
+    let moved = two(sink fresh(LONG), later(c)?);
+    let lent = look(in fresh(LONG), later(c)?);
+    let nested = two(sink fresh(LONG), two(sink fresh(SHORT), later(c)?));
+    let t = Two { a: fresh(LONG), b: later(c)? };
+    let (a, b) = (fresh(LONG), later(c)?);
+    let second = both(sink fresh(LONG), sink text(c)?);
+    Result::Ok(moved +% lent +% nested +% t.a.len() +% t.b +% a.len() +% b +% second)
+}
+
+fn looped(c: u64) -> Result[u64, u64] {
+    let mut n: u64 = 0;
+    for _ in 0..SHORT {
+        n = n +% two(sink fresh(SHORT), later(c)?);
+    }
+    Result::Ok(n)
+}
+
+fn filled(in v: Boxed, b: u64) -> u64 {
+    v.items.len() +% b
+}
+
+fn plain(in v: Either, b: u64) -> u64 {
+    match v {
+        Either::Plain(items) => items.len() +% b,
+        Either::Deep(_) => b,
+    }
+}
+
+// The boxes' release frees these temporaries on the `?` path, so the pending
+// drop must leave them alone: freeing them twice aborts the program.
+fn boxed(c: u64) -> Result[u64, u64] {
+    let held = filled(in Boxed { items: fresh(LONG), tail: Box::new(SHORT) }, later(c)?);
+    let either = plain(in Either::Plain(fresh(LONG)), later(c)?);
+    Result::Ok(held +% either)
+}
+
+// Recursive, so it stays a call and its `?` stays a return.
+fn called(c: u64, depth: u64) -> Result[u64, u64] {
+    if depth != 0 {
+        return called(c, depth -% 1);
+    }
+    Result::Ok(look(in fresh(LONG), later(c)?))
+}
+
+// The sequences are viewed without a name, the first across the call that
+// makes the second.
+fn viewed() -> u64 {
+    let same = fresh(LONG).as_slice().eq(fresh(LONG).as_slice());
+    fresh(LONG).as_slice().len() +% if same { 1 } else { 0 }
+}
+
+fn value(r: Result[u64, u64]) -> u64 {
+    match r {
+        Result::Ok(v) => v,
+        Result::Err(_) => FAILED,
+    }
+}
+
+pub fn main() -> i32 {
+    let mut total: u64 = 0;
+    for i in 0..ROUNDS {
+        let c = i % 2 *% SHORT;
+        total = total +% value(operands(c)) +% value(looped(c)) +% value(called(c, i % SHORT));
+        total = total +% value(boxed(c)) +% viewed();
+    }
+    if total == EXPECTED_TOTAL { 0 } else { 1 }
+}

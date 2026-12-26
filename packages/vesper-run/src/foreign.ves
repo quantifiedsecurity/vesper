@@ -27,6 +27,7 @@
 // host (`ForeignError`): foreign memory, floats, function pointers handed
 // to C. A parameter kind it does not marshal yet declines the program.
 
+use @vesper-std/sugar::guard;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::util::{add, inc, push_decimal, u32_at, u64_at, u8_at};
 use @vesper/ffi-lowering::{
@@ -412,8 +413,8 @@ fn desc_bytes(in machine: M, desc: u32) -> ChunkSeq[u8] {
 
 // ----- the stopped operation ---------------------------------------------------
 
-// The library row whose effect (`Ffi$<name>`) is `effect`, or NONE64.
-fn find_library(in machine: M, effect: u32) -> u64 {
+// The library row whose effect (`Ffi$<name>`) is `effect`.
+fn find_library(in machine: M, effect: u32) -> Option[u64] {
     let prefix = FOREIGN_PREFIX_LEN;
     let start = add(machine.ctx.names.start(effect), prefix);
     let end = machine.ctx.names.end(effect);
@@ -427,15 +428,15 @@ fn find_library(in machine: M, effect: u32) -> u64 {
             .text[start..end]
             .eq(in machine.fs.text[machine.fs.start(lib.name)..machine.fs.end(lib.name)])
         {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 // The function row of library `lib` the operation `op` is (its name up to
-// a `$`: the rest is the slice lengths), or NONE64.
-fn find_function(in machine: M, lib: u64, op: u32) -> u64 {
+// a `$`: the rest is the slice lengths).
+fn find_function(in machine: M, lib: u64, op: u32) -> Option[u64] {
     let row = machine.fs.lib(lib);
     let start = machine.ctx.names.start(op);
     let mut end = machine.ctx.names.end(op);
@@ -455,10 +456,10 @@ fn find_function(in machine: M, lib: u64, op: u32) -> u64 {
             .text[start..end]
             .eq(in machine.fs.text[machine.fs.start(fun.sym)..machine.fs.end(fun.sym)])
         {
-            return index;
+            return Option::Some(index);
         }
     }
-    NONE64
+    Option::None
 }
 
 // `"<library>::<symbol>"` followed by `rest`.
@@ -656,33 +657,33 @@ fn option_payload(inout machine: M, value: Val, nullable: bool) -> (bool, Val) {
     if aggregate.ctor == machine.none_sym {
         return (false, value);
     }
-    let index = field_index(in machine, aggregate, machine.zero_sym);
-    if aggregate.ctor != machine.some_sym || index == NONE64 {
-        fail(inout machine, "not an Option");
-        return (false, value);
+    if aggregate.ctor == machine.some_sym {
+        if let Option::Some(index) = field_index(in machine, aggregate, machine.zero_sym) {
+            return (true, kid(in machine, add(aggregate.kid_start, index)));
+        }
     }
-    (true, kid(in machine, add(aggregate.kid_start, index)))
+    fail(inout machine, "not an Option");
+    (false, value)
 }
 
-// The row of the wire struct `name` of library `lib`, or NONE64.
-fn wire_row(in machine: M, lib: u64, name: u32) -> u64 {
+// The row of the wire struct `name` of library `lib`.
+fn wire_row(in machine: M, lib: u64, name: u32) -> Option[u64] {
     let row = machine.fs.lib(lib);
     for i in 0..row.wire_count {
         if machine.fs.ws(add(row.wire_start, i)).name == name {
-            return add(row.wire_start, i);
+            return Option::Some(add(row.wire_start, i));
         }
     }
-    NONE64
+    Option::None
 }
 
 // The bytes one element of a pointee takes: a scalar's width or a wire
 // struct's size.
 fn pointee_size(in machine: M, lib: u64, par: Par) -> u64 {
     if par.elem_is_struct {
-        let row = wire_row(in machine, lib, par.type_name);
-        if row == NONE64 {
+        guard let Option::Some(row) = wire_row(in machine, lib, par.type_name) else {
             return 0;
-        }
+        };
         return machine.fs.ws(row).size;
     }
     scalar_width(par.elem_scalar)
@@ -710,11 +711,10 @@ fn encode_struct(
             continue;
         }
         let name = descriptor_name(inout machine, field.name);
-        let index = field_index(in machine, aggregate, name);
-        if index == NONE64 {
+        guard let Option::Some(index) = field_index(in machine, aggregate, name) else {
             fail(inout machine, "wire struct value lacks a field");
             return;
-        }
+        };
         let field_value = kid(in machine, add(aggregate.kid_start, index));
         let at = add(base, field.offset);
         if field.kind == F_INT {
@@ -727,8 +727,7 @@ fn encode_struct(
                 let ok = buf.try_set(add(at, k), wrapping_u8(byte & BYTE_MASK));
             }
         } else {
-            let inner = wire_row(in machine, lib, field.struct_name);
-            if inner != NONE64 {
+            if let Option::Some(inner) = wire_row(in machine, lib, field.struct_name) {
                 encode_struct(inout machine, lib, inner, field_value, inout buf, at);
             }
         }
@@ -755,11 +754,10 @@ fn encode_pointee(
     at: u64,
 ) {
     if par.elem_is_struct {
-        let row = wire_row(in machine, lib, par.type_name);
-        if row == NONE64 {
+        guard let Option::Some(row) = wire_row(in machine, lib, par.type_name) else {
             fail(inout machine, "unknown wire struct");
             return;
-        }
+        };
         encode_struct(inout machine, lib, row, value, inout buf, at);
     } else {
         let word = int_word(inout machine, value);
@@ -810,8 +808,7 @@ fn decode_struct(inout machine: M, lib: u64, row: u64, in buf: ChunkSeq[u8], bas
             }
             value = make(inout machine, T_TUPLE, 0, kid_start);
         } else {
-            let inner = wire_row(in machine, lib, field.struct_name);
-            if inner != NONE64 {
+            if let Option::Some(inner) = wire_row(in machine, lib, field.struct_name) {
                 value = decode_struct(inout machine, lib, inner, in buf, at);
             }
         }
@@ -970,11 +967,10 @@ fn handle_field(inout machine: M, value: Val, in name: Str) -> u64 {
     }
     let aggregate = agg(in machine, value);
     let field = name_of(inout machine, name);
-    let index = field_index(in machine, aggregate, field);
-    if index == NONE64 {
+    guard let Option::Some(index) = field_index(in machine, aggregate, field) else {
         fail(inout machine, "not a handle");
         return 0;
-    }
+    };
     kid(in machine, add(aggregate.kid_start, index)).payload
 }
 
@@ -982,16 +978,14 @@ fn handle_field(inout machine: M, value: Val, in name: Str) -> u64 {
 // function it calls, the words and the buffers.
 pub fn take_foreign_call(inout machine: M) -> ForeignCall {
     let mut call = call_new();
-    let lib = find_library(in machine, machine.foreign_effect);
-    if lib == NONE64 {
+    guard let Option::Some(lib) = find_library(in machine, machine.foreign_effect) else {
         fail(inout machine, "no imported library for an effect");
         return call;
-    }
-    let fun_index = find_function(in machine, lib, machine.foreign_op);
-    if fun_index == NONE64 {
+    };
+    guard let Option::Some(fun_index) = find_function(in machine, lib, machine.foreign_op) else {
         fail(inout machine, "no host function for a library operation");
         return call;
-    }
+    };
     call.lib = lib;
     call.fun = fun_index;
     let row = machine.fs.lib(lib);
@@ -1460,11 +1454,10 @@ pub fn answer_foreign_call(inout machine: M, in call: ForeignCall) {
 
 fn decode_pointee(inout machine: M, lib: u64, par: Par, in buf: ChunkSeq[u8], at: u64) -> Val {
     if par.elem_is_struct {
-        let row = wire_row(in machine, lib, par.type_name);
-        if row == NONE64 {
+        guard let Option::Some(row) = wire_row(in machine, lib, par.type_name) else {
             fail(inout machine, "unknown wire struct");
             return unit();
-        }
+        };
         return decode_struct(inout machine, lib, row, in buf, at);
     }
     let width = scalar_width(par.elem_scalar);

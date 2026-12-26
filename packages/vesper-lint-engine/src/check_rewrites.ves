@@ -1,0 +1,2128 @@
+// Checks that rewrite an expression or a statement into a shorter form of the
+// language: casts and operators (§2.2), total indexing and element loops
+// (§4.3, §5.6), library comprehensions (§7.6 to §7.8), and struct updates and
+// patterns (§4.2).
+use @vesper-std/sugar::guard;
+use @vesper/ast::{
+    Ast,
+    EX_BINARY,
+    EX_CALL,
+    EX_FIELD,
+    EX_LITERAL,
+    EX_NAME,
+    ExprNode,
+    FnNode,
+    LIT_BOOL,
+    PAT_CONSTRUCTOR,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
+};
+use @vesper/check-data::names::STRUCT_BASE;
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/check-lower-input::lint_input::lint_checked_parameter_type;
+use @vesper/front::Tokens;
+use @vesper/front::lex::token_end;
+use @vesper/lint::checks::{
+    CheckedRule,
+    ComprehensionCheck,
+    ContainerCheck,
+    FlowCheck,
+    OperatorCheck,
+    check_id,
+};
+use self::check_support::{
+    Checks,
+    EX_ASSIGN,
+    EX_BLOCK,
+    EX_FOR,
+    EX_IF,
+    EX_INDEX,
+    EX_MATCH,
+    EX_RANGE,
+    EX_RETURN,
+    EX_STRUCT,
+    PAIR_SECOND,
+    PAIR_WORDS,
+    PAT_BIND,
+    PAT_LITERAL,
+    PAT_TUPLE,
+    STMT_EXPR,
+    STMT_LET,
+    U16_BITS,
+    U32_BITS,
+    U64_BITS,
+    U8_BITS,
+    advise,
+    argument,
+    balanced,
+    called,
+    exits,
+    has_comment,
+    imports,
+    int_bits,
+    is_array,
+    is_binary,
+    is_copy,
+    is_place,
+    is_scalar,
+    is_signed,
+    is_unary,
+    mentions,
+    method,
+    next_is,
+    parameter,
+    previous_token,
+    put,
+    put_expr,
+    put_operand,
+    put_range,
+    repair,
+    root_name,
+    same_bytes,
+    significant,
+    spells,
+    squeeze,
+    squeeze_expr,
+    starts_with,
+    statement,
+    text_is,
+    token_is,
+    type_head,
+    type_of,
+    uses,
+    writes_through_calls,
+};
+use self::idioms::{IdiomFinding, expression_walk, token_at, tokens_start};
+
+const MIN_FMT_WRITES: u64 = 3;
+const MIN_COPIED_FIELDS: u64 = 2;
+const MIN_RANGES: u64 = 2;
+const WIDEN_PREFIX_BYTES: u64 = 6;
+const WRAPPING_PREFIX_BYTES: u64 = 9;
+
+// `value` cast to the `suffix` type by `operator`.
+fn cast_text(
+    in bytes: Slice[u8],
+    value: ExprNode,
+    in operator: Str,
+    in suffix: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put_operand(inout text, in bytes, value);
+    put(inout text, in operator);
+    text.extend(in suffix);
+    text
+}
+
+fn infix_text(
+    in bytes: Slice[u8],
+    left: ExprNode,
+    in operator: Str,
+    right: ExprNode,
+) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put_operand(inout text, in bytes, left);
+    put(inout text, in operator);
+    put_operand(inout text, in bytes, right);
+    text
+}
+
+fn complement_text(in bytes: Slice[u8], value: ExprNode) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put(inout text, in "~");
+    put_operand(inout text, in bytes, value);
+    text
+}
+
+// The `any` or `all` comprehension for the loop `looped`, whose body is `test`.
+fn quantifier_text(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    looped: ExprNode,
+    test: ExprNode,
+    any: bool,
+) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    put(inout text, in if any { "any" } else { "all" });
+    put(inout text, in "{ { ");
+    if any {
+        put_expr(inout text, in bytes, expr_at(in ast, test.a));
+    } else {
+        put_negated(inout text, in ast, in bytes, expr_at(in ast, test.a));
+    }
+    put(inout text, in " } | ");
+    put_pattern(inout text, in ast, in bytes, looped.a);
+    put(inout text, in " in ");
+    put_expr(inout text, in bytes, expr_at(in ast, looped.b));
+    put(inout text, in " }");
+    text
+}
+
+// The operands of the `||` chain `e`, left to right.
+fn collect_disjuncts(in ast: Ast, e: ExprNode, inout operands: ChunkSeq[ExprNode]) {
+    if is_binary(in ast, e, in "||") {
+        collect_disjuncts(in ast, expr_at(in ast, e.b), inout operands);
+        collect_disjuncts(in ast, expr_at(in ast, e.c), inout operands);
+    } else {
+        operands.push(e);
+    }
+}
+
+fn disjuncts(in ast: Ast, e: ExprNode) -> ChunkSeq[ExprNode] {
+    let mut operands = ChunkSeq::new[ExprNode]();
+    collect_disjuncts(in ast, e, inout operands);
+    operands
+}
+
+// Whether an expression can stand at `[start, end)` without parentheses.
+fn bare(in tokens: Tokens, in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    let before = match previous_token(in tokens, start) {
+        Option::None => true,
+        Option::Some(i) =>
+            token_is(in tokens, in bytes, i, in "=")
+                || token_is(in tokens, in bytes, i, in "(")
+                || token_is(in tokens, in bytes, i, in ",")
+                || token_is(in tokens, in bytes, i, in "{")
+                || token_is(in tokens, in bytes, i, in ";")
+                || token_is(in tokens, in bytes, i, in "=>")
+                || token_is(in tokens, in bytes, i, in "return"),
+    };
+    let after = significant(in tokens, token_at(in tokens, end));
+    before
+        && (after >= tokens.start.len()
+            || token_is(in tokens, in bytes, after, in ";")
+            || token_is(in tokens, in bytes, after, in ")")
+            || token_is(in tokens, in bytes, after, in ",")
+            || token_is(in tokens, in bytes, after, in "}"))
+}
+
+// A node's span begins and ends inside the parentheses of its first and last
+// operand; this takes those parentheses in.
+fn grouped(in tokens: Tokens, in bytes: Slice[u8], start: u64, end: u64) -> (u64, u64) {
+    let mut from = start;
+    let mut to = end;
+    while !balanced(in bytes, from, to) {
+        let closers = balanced(in bytes, start, to);
+        let after = significant(in tokens, token_at(in tokens, to));
+        if !closers && token_is(in tokens, in bytes, after, in ")") {
+            to = token_end(in tokens, after);
+            continue;
+        }
+        match previous_token(in tokens, from) {
+            Option::Some(i) => {
+                if !token_is(in tokens, in bytes, i, in "(") {
+                    return (start, end);
+                }
+                from = tokens_start(in tokens, i);
+            },
+            Option::None => return (start, end),
+        }
+    }
+    (from, to)
+}
+
+// Replaces the span of `e` with the operator expression `text`.
+fn replace_expr(
+    inout checks: Checks,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    check: u64,
+    fi: u64,
+    e: ExprNode,
+    in text: ChunkSeq[u8],
+) {
+    let start = widen_u64(e.start);
+    let end = widen_u64(e.end);
+    if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
+        advise(inout checks.found, check, fi, start, end);
+        return;
+    }
+    if bare(in tokens, in bytes, start, end) {
+        repair(inout checks, check, fi, start, end, in text.as_slice());
+    } else {
+        let mut grouped = ChunkSeq::new[u8]();
+        put(inout grouped, in "(");
+        grouped.extend(in text.as_slice());
+        put(inout grouped, in ")");
+        repair(inout checks, check, fi, start, end, in grouped.as_slice());
+    }
+}
+
+// Whether the module declares a function of this name, which then is not the
+// built-in one.
+fn declares(in tokens: Tokens, in bytes: Slice[u8], in name: Slice[u8]) -> bool {
+    let mut i: u64 = 0;
+    while i < tokens.start.len() {
+        if token_is(in tokens, in bytes, i, in "fn") {
+            let j = significant(in tokens, i +% 1);
+            if j < tokens.start.len() {
+                let lo = tokens_start(in tokens, j);
+                let hi = token_end(in tokens, j);
+                if lo <= hi && hi <= bytes.len() && bytes[lo..hi].eq(in name) {
+                    return true;
+                }
+            }
+        }
+        i = i +% 1;
+    }
+    false
+}
+
+// The width a scalar type name such as `u32` gives, or 0.
+fn suffix_bits(in suffix: Slice[u8]) -> u64 {
+    if suffix.eq(in "u8".as_bytes()) || suffix.eq(in "i8".as_bytes()) {
+        U8_BITS
+    } else if suffix.eq(in "u16".as_bytes()) || suffix.eq(in "i16".as_bytes()) {
+        U16_BITS
+    } else if suffix.eq(in "u32".as_bytes()) || suffix.eq(in "i32".as_bytes()) {
+        U32_BITS
+    } else if suffix.eq(in "u64".as_bytes()) || suffix.eq(in "i64".as_bytes()) {
+        U64_BITS
+    } else {
+        0
+    }
+}
+
+fn signed_suffix(in suffix: Slice[u8]) -> bool {
+    !suffix.is_empty() && suffix[0..1].eq(in "i".as_bytes())
+}
+
+// The single plain argument of a call without type arguments, or `none()`.
+fn sole_argument(in ast: Ast, e: ExprNode) -> u32 {
+    if list_len(in ast, e.c) != 1 || list_len(in ast, e.b) != 0 {
+        return none();
+    }
+    let arg = argument(in ast, e, 0);
+    if arg.pass != 0 || arg.explicit {
+        none()
+    } else {
+        arg.expr
+    }
+}
+
+fn conversion_call(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    let name = called(in ast, e);
+    if name == none() {
+        return;
+    }
+    let arg = sole_argument(in ast, e);
+    if arg == none() {
+        return;
+    }
+    let widen = starts_with(in ast, name, in "widen_");
+    if !widen && !starts_with(in ast, name, in "wrapping_") {
+        return;
+    }
+    let spelled = lint_name_bytes(in ast, name);
+    let skip = if widen {
+        WIDEN_PREFIX_BYTES
+    } else {
+        WRAPPING_PREFIX_BYTES
+    };
+    let suffix = spelled[skip..spelled.len()];
+    let bits = suffix_bits(in suffix);
+    if bits == 0 || declares(in tokens, in bytes, in spelled.as_slice()) {
+        return;
+    }
+    let value = expr_at(in ast, arg);
+    let from = type_of(in world, value);
+    let from_bits = int_bits(in world, from);
+    if from_bits == 0 {
+        return;
+    }
+    // `:>` only widens within one signedness; `as%` truncates any integer.
+    if widen && (from_bits >= bits || is_signed(in world, from) != signed_suffix(in suffix)) {
+        return;
+    }
+    let operator = if widen { " :> " } else { " as% " };
+    let text = cast_text(in bytes, value, in operator, in suffix);
+    replace_expr(
+        inout checks,
+        in tokens,
+        in bytes,
+        check_id(
+            CheckedRule::Operator,
+            if widen {
+                OperatorCheck::WideningCast
+            } else {
+                OperatorCheck::ModularCast
+            },
+        ),
+        fi,
+        e,
+        in text,
+    );
+}
+
+fn saturating_operator(in name: Slice[u8]) -> Str {
+    let prefix = "saturating_".as_bytes();
+    if name.len() <= prefix.len() || !name[0..prefix.len()].eq(in prefix) {
+        return "";
+    }
+    let rest = name[prefix.len()..name.len()];
+    if operation_on(in rest, in "add_") {
+        " +| "
+    } else if operation_on(in rest, in "sub_") {
+        " -| "
+    } else if operation_on(in rest, in "mul_") {
+        " *| "
+    } else {
+        ""
+    }
+}
+
+// Whether `name` is `head` followed by an unsigned width, as `add_u32` is.
+fn operation_on(in name: Slice[u8], in head: Str) -> bool {
+    let start = head.as_bytes();
+    name.len() > start.len()
+        && name[0..start.len()].eq(in start)
+        && suffix_bits(in name[start.len()..name.len()]) != 0
+}
+
+// The `@vesper-std/core::saturating` functions are the saturating operators.
+fn saturating_call(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    let name = called(in ast, e);
+    if name == none() || list_len(in ast, e.c) != 2 {
+        return;
+    }
+    let spelled = lint_name_bytes(in ast, name);
+    let op = saturating_operator(in spelled.as_slice());
+    if op.as_bytes().is_empty() || declares(in tokens, in bytes, in spelled.as_slice()) {
+        return;
+    }
+    let mut full = false;
+    let mut i: u64 = 0;
+    while i < tokens.start.len() && !full {
+        full = token_is(in tokens, in bytes, i, in "saturating");
+        i = i +% 1;
+    }
+    if !full {
+        return;
+    }
+    let left = argument(in ast, e, 0);
+    let right = argument(in ast, e, 1);
+    if left.pass != 0 || right.pass != 0 {
+        return;
+    }
+    let text = infix_text(
+        in bytes,
+        expr_at(in ast, left.expr),
+        in op,
+        expr_at(in ast, right.expr),
+    );
+    replace_expr(
+        inout checks,
+        in tokens,
+        in bytes,
+        check_id(CheckedRule::Operator, OperatorCheck::SaturatingOperator),
+        fi,
+        e,
+        in text,
+    );
+}
+
+// The spelling of an unsigned type and of its largest value.
+fn unsigned_name(bits: u64) -> Str {
+    if bits == U8_BITS {
+        "u8"
+    } else if bits == U16_BITS {
+        "u16"
+    } else if bits == U32_BITS {
+        "u32"
+    } else if bits == U64_BITS {
+        "u64"
+    } else {
+        ""
+    }
+}
+
+fn unsigned_maximum(bits: u64) -> Str {
+    if bits == U8_BITS {
+        "255"
+    } else if bits == U16_BITS {
+        "65535"
+    } else if bits == U32_BITS {
+        "4294967295"
+    } else if bits == U64_BITS {
+        "18446744073709551615"
+    } else {
+        ""
+    }
+}
+
+// A block's text without its braces.
+fn unbraced(in text: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    let n = text.len();
+    if n >= 2 && text[0..1].eq(in "{".as_bytes()) && text[(n -% 1)..n].eq(in "}".as_bytes()) {
+        o.extend(in text[1..(n -% 1)]);
+    } else {
+        o.extend(in text.as_slice());
+    }
+    o
+}
+
+fn is_maximum(in text: ChunkSeq[u8], bits: u64) -> bool {
+    let ty = unsigned_name(bits);
+    let number = unsigned_maximum(bits);
+    let mut plain = ChunkSeq::new[u8]();
+    put(inout plain, in number);
+    let mut suffixed = ChunkSeq::new[u8]();
+    put(inout suffixed, in number);
+    put(inout suffixed, in ty);
+    let mut named = ChunkSeq::new[u8]();
+    put(inout named, in ty);
+    put(inout named, in "::MAX");
+    same_bytes(in text, in plain)
+        || same_bytes(in text, in suffixed)
+        || same_bytes(in text, in named)
+}
+
+// `if x > MAX { MAX } else { x as% uN }` is `x as| uN`.
+fn clamp_cast(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    if e.c == none() {
+        return;
+    }
+    let condition = expr_at(in ast, e.a);
+    if !is_binary(in ast, condition, in ">") && !is_binary(in ast, condition, in ">=") {
+        return;
+    }
+    let value = expr_at(in ast, condition.b);
+    if !is_place(in ast, condition.b) {
+        return;
+    }
+    let from = type_of(in world, value);
+    if int_bits(in world, from) == 0 || is_signed(in world, from) {
+        return;
+    }
+    let bound = squeeze_expr(in tokens, in bytes, expr_at(in ast, condition.c));
+    let subject = squeeze_expr(in tokens, in bytes, value);
+    let yes = unbraced(in squeeze_expr(in tokens, in bytes, expr_at(in ast, e.b)));
+    let no = unbraced(in squeeze_expr(in tokens, in bytes, expr_at(in ast, e.c)));
+    for bits in [U8_BITS, U16_BITS, U32_BITS] {
+        if int_bits(in world, from) <= bits
+            || !is_maximum(in bound, bits)
+            || !is_maximum(in yes, bits)
+        {
+            continue;
+        }
+        let ty = unsigned_name(bits);
+        let mut cast = ChunkSeq::new[u8]();
+        cast.extend(in subject.as_slice());
+        put(inout cast, in "as%");
+        put(inout cast, in ty);
+        let mut call = ChunkSeq::new[u8]();
+        put(inout call, in "wrapping_");
+        put(inout call, in ty);
+        put(inout call, in "(");
+        call.extend(in subject.as_slice());
+        put(inout call, in ")");
+        if same_bytes(in no, in cast) || same_bytes(in no, in call) {
+            let text = cast_text(in bytes, value, in " as| ", in ty.as_bytes());
+            replace_expr(
+                inout checks,
+                in tokens,
+                in bytes,
+                check_id(CheckedRule::Operator, OperatorCheck::SaturatingCast),
+                fi,
+                e,
+                in text,
+            );
+            return;
+        }
+    }
+}
+
+// `x ^ uN::MAX` is `~x`.
+fn complement(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    if !is_binary(in ast, e, in "^") {
+        return;
+    }
+    let value = expr_at(in ast, e.b);
+    let ty = type_of(in world, value);
+    if int_bits(in world, ty) == 0 || is_signed(in world, ty) {
+        return;
+    }
+    let name = unsigned_name(int_bits(in world, ty));
+    let mut mask = ChunkSeq::new[u8]();
+    put(inout mask, in name);
+    put(inout mask, in "::MAX");
+    if !same_bytes(in squeeze_expr(in tokens, in bytes, expr_at(in ast, e.c)), in mask) {
+        return;
+    }
+    let text = complement_text(in bytes, value);
+    replace_expr(
+        inout checks,
+        in tokens,
+        in bytes,
+        check_id(CheckedRule::Operator, OperatorCheck::Complement),
+        fi,
+        e,
+        in text,
+    );
+}
+
+// The operator of `value` when it has a compound assignment form, else nothing.
+fn compound_operator(in ast: Ast, value: ExprNode) -> ChunkSeq[u8] {
+    let mut found = ChunkSeq::new[u8]();
+    for op in ["+%", "-%", "*%", "+", "-", "*", "/", "%", "&", "|", "^"] {
+        if is_binary(in ast, value, in op) {
+            put(inout found, in op);
+        }
+    }
+    found
+}
+
+// `p = p + d` on a name or a field path is `p += d`.
+fn compound_assignment(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    let place = expr_at(in ast, e.b);
+    let value = expr_at(in ast, e.c);
+    if value.kind != EX_BINARY || !is_place(in ast, e.b) {
+        return;
+    }
+    // The source spells a plain '='; a compound assignment lowers to one too.
+    if !next_is(in tokens, in bytes, widen_u64(place.end), in "=") {
+        return;
+    }
+    let op = compound_operator(in ast, value);
+    if op.is_empty() || int_bits(in world, type_of(in world, value)) == 0 {
+        return;
+    }
+    let left = squeeze_expr(in tokens, in bytes, expr_at(in ast, value.b));
+    let target = squeeze_expr(in tokens, in bytes, place);
+    if !same_bytes(in left, in target) || writes_through_calls(in ast, value.c) {
+        return;
+    }
+    let right = expr_at(in ast, value.c);
+    let start = widen_u64(place.start);
+    let end = widen_u64(right.end);
+    if end < widen_u64(e.start)
+        || has_comment(in tokens, start, end)
+        || !balanced(in bytes, widen_u64(right.start), end)
+    {
+        return;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    put_expr(inout text, in bytes, place);
+    put(inout text, in " ");
+    text.extend(in op.as_slice());
+    put(inout text, in "= ");
+    put_expr(inout text, in bytes, right);
+    // A parenthesized right operand leaves its closer outside the node.
+    if next_is(in tokens, in bytes, end, in ")") {
+        advise(
+            inout checks.found,
+            check_id(CheckedRule::Operator, OperatorCheck::AssignOpPattern),
+            fi,
+            start,
+            end,
+        );
+    } else {
+        repair(
+            inout checks,
+            check_id(CheckedRule::Operator, OperatorCheck::AssignOpPattern),
+            fi,
+            start,
+            end,
+            in text.as_slice(),
+        );
+    }
+}
+
+// The element type of a `ChunkSeq` or `Slice`.
+fn element_type(in world: LintWorld, ty: u32) -> u32 {
+    if ty == none() {
+        return none();
+    }
+    let node = world.l.ctx.types.node(ty);
+    if node.n == 0 {
+        return none();
+    }
+    world.l.ctx.types.items.try_get(widen_u64(node.a)).unwrap_or(none())
+}
+
+// Whether a `for` can read the elements of a receiver of type `ty` without
+// taking it.
+fn has_elements(in world: LintWorld, ty: u32) -> bool {
+    let head = type_head(in world, ty);
+    let k = world.l.ctx.world.k;
+    head != 0 && (head == k.chunk_seq || head == k.slice)
+}
+
+// What a sequence of this type takes to be read as a slice.
+fn slice_view(in world: LintWorld, ty: u32) -> Str {
+    if type_head(in world, ty) == world.l.ctx.world.k.chunk_seq {
+        ".as_slice()"
+    } else {
+        ""
+    }
+}
+
+fn is_sequence(in world: LintWorld, ty: u32) -> bool {
+    let head = type_head(in world, ty);
+    let k = world.l.ctx.world.k;
+    head != 0 && (head == k.chunk_seq || head == k.slice)
+}
+
+// `if i < s.len() { Option::Some(s[i]) } else { Option::None }` is `s[?i]`.
+fn guarded_index(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    if e.c == none() {
+        return;
+    }
+    let condition = expr_at(in ast, e.a);
+    if !is_binary(in ast, condition, in "<") {
+        return;
+    }
+    let length = expr_at(in ast, condition.c);
+    let name = method(in ast, length);
+    if name == none() || !spells(in ast, name, in "len") {
+        return;
+    }
+    let receiver = expr_at(in ast, expr_at(in ast, length.a).a);
+    let ty = type_of(in world, receiver);
+    if !is_sequence(in world, ty) || !is_scalar(in world, element_type(in world, ty)) {
+        return;
+    }
+    let index = expr_at(in ast, condition.b);
+    let mut some = ChunkSeq::new[u8]();
+    put(inout some, in "Option::Some(");
+    some.extend(in squeeze_expr(in tokens, in bytes, receiver).as_slice());
+    put(inout some, in "[");
+    some.extend(in squeeze_expr(in tokens, in bytes, index).as_slice());
+    put(inout some, in "])");
+    let yes = unbraced(in squeeze_expr(in tokens, in bytes, expr_at(in ast, e.b)));
+    let no = unbraced(in squeeze_expr(in tokens, in bytes, expr_at(in ast, e.c)));
+    if !same_bytes(in yes, in some) || !text_is(in no, in "Option::None") {
+        return;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    put_expr(inout text, in bytes, receiver);
+    put(inout text, in "[?");
+    put_expr(inout text, in bytes, index);
+    put(inout text, in "]");
+    let start = widen_u64(e.start);
+    let end = widen_u64(e.end);
+    if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
+        advise(
+            inout checks.found,
+            check_id(CheckedRule::ContainerMath, ContainerCheck::GuardedIndex),
+            fi,
+            start,
+            end,
+        );
+    } else {
+        repair(
+            inout checks,
+            check_id(CheckedRule::ContainerMath, ContainerCheck::GuardedIndex),
+            fi,
+            start,
+            end,
+            in text.as_slice(),
+        );
+    }
+}
+
+fn checked_read(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    let name = method(in ast, e);
+    if name == none() || !spells(in ast, name, in "try_get") {
+        return;
+    }
+    let arg = sole_argument(in ast, e);
+    let subject = expr_at(in ast, e.a).a;
+    if arg == none() || !is_place(in ast, subject) {
+        return;
+    }
+    let receiver = expr_at(in ast, subject);
+    let ty = type_of(in world, receiver);
+    if !is_sequence(in world, ty) || !is_scalar(in world, element_type(in world, ty)) {
+        return;
+    }
+    let start = widen_u64(receiver.start);
+    let end = widen_u64(e.end);
+    let index = expr_at(in ast, arg);
+    let mut text = ChunkSeq::new[u8]();
+    put_expr(inout text, in bytes, receiver);
+    put(inout text, in "[?");
+    put_expr(inout text, in bytes, index);
+    put(inout text, in "]");
+    if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
+        advise(
+            inout checks.found,
+            check_id(CheckedRule::ContainerMath, ContainerCheck::ManualTotalIndex),
+            fi,
+            start,
+            end,
+        );
+    } else {
+        repair(
+            inout checks,
+            check_id(CheckedRule::ContainerMath, ContainerCheck::ManualTotalIndex),
+            fi,
+            start,
+            end,
+            in text.as_slice(),
+        );
+    }
+}
+
+// The one expression of a block that holds nothing else, or `none()`.
+fn sole(in ast: Ast, id: u32) -> u32 {
+    if id == none() {
+        return none();
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_BLOCK {
+        return id;
+    }
+    let count = list_len(in ast, e.a);
+    if count == 0 {
+        e.b
+    } else if count == 1 && e.b == none() {
+        let only = statement(in ast, e, 0);
+        if only.kind == STMT_EXPR {
+            only.value
+        } else {
+            none()
+        }
+    } else {
+        none()
+    }
+}
+
+// The name a binding pattern binds, or `none()`.
+fn binding(in ast: Ast, id: u32) -> u32 {
+    if id == none() {
+        return none();
+    }
+    let p = pat_at(in ast, id);
+    if p.kind == PAT_BIND { p.a } else { none() }
+}
+
+fn put_pattern(inout o: ChunkSeq[u8], in ast: Ast, in bytes: Slice[u8], id: u32) {
+    let p = pat_at(in ast, id);
+    put_range(inout o, in bytes, widen_u64(p.start), widen_u64(p.end));
+}
+
+// A loop variable name the function does not use, or nothing.
+fn unused_word(in tokens: Tokens, in bytes: Slice[u8], f: FnNode) -> Str {
+    let from = widen_u64(f.start);
+    let to = widen_u64(f.end);
+    if mentions(in tokens, in bytes, from, to, in "item".as_bytes()) == 0 {
+        "item"
+    } else if mentions(in tokens, in bytes, from, to, in "element".as_bytes()) == 0 {
+        "element"
+    } else if mentions(in tokens, in bytes, from, to, in "entry".as_bytes()) == 0 {
+        "entry"
+    } else {
+        ""
+    }
+}
+
+// What a rewrite to an element loop writes over `[from, to)`: the element for a
+// read or an assigned `subject[index]`, and the head or the closer of a
+// `let _ = subject.try_set(index, value)` that becomes an assignment.
+copy struct ElementUse {
+    from: u64,
+    to: u64,
+    kind: u8,
+}
+
+const ELEMENT_READ: u8 = 0;
+const ELEMENT_WRITE: u8 = 1;
+const SET_HEAD: u8 = 2;
+const SET_TAIL: u8 = 3;
+// `try_set` takes the index and the value.
+const TRY_SET_ARGS: u64 = 2;
+
+// Whether `id` is `subject[index]` for the subject spelled `wanted`.
+fn is_element(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    id: u32,
+    index: u32,
+    in wanted: ChunkSeq[u8],
+) -> bool {
+    let x = expr_at(in ast, id);
+    if x.kind != EX_INDEX {
+        return false;
+    }
+    let at = expr_at(in ast, x.b);
+    let base = squeeze_expr(in tokens, in bytes, expr_at(in ast, x.a));
+    at.kind == EX_NAME && at.a == index && same_bytes(in base, in wanted)
+}
+
+// The byte where `let _ = ` starts before the discarded call `[start, end)`,
+// or nothing when the call is not a whole `let _` statement.
+fn discard_start(in tokens: Tokens, in bytes: Slice[u8], start: u64, end: u64) -> Option[u64] {
+    let equals = previous_token(in tokens, start)?;
+    if !token_is(in tokens, in bytes, equals, in "=") {
+        return Option::None;
+    }
+    let blank = previous_token(in tokens, tokens_start(in tokens, equals))?;
+    if !token_is(in tokens, in bytes, blank, in "_") {
+        return Option::None;
+    }
+    let keyword = previous_token(in tokens, tokens_start(in tokens, blank))?;
+    if !token_is(in tokens, in bytes, keyword, in "let")
+        || !next_is(in tokens, in bytes, end, in ";")
+    {
+        return Option::None;
+    }
+    Option::Some(tokens_start(in tokens, keyword))
+}
+
+// Adds the edits of `let _ = subject.try_set(index, value)`; false when `x` is
+// some other call.
+fn element_set(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    x: ExprNode,
+    index: u32,
+    in wanted: ChunkSeq[u8],
+    inout found: ChunkSeq[ElementUse],
+) -> bool {
+    let name = method(in ast, x);
+    if name == none()
+        || !spells(in ast, name, in "try_set")
+        || list_len(in ast, x.c) != TRY_SET_ARGS
+    {
+        return false;
+    }
+    let receiver = expr_at(in ast, expr_at(in ast, x.a).a);
+    let at = expr_at(in ast, argument(in ast, x, 0).expr);
+    if at.kind != EX_NAME
+        || at.a != index
+        || !same_bytes(in squeeze_expr(in tokens, in bytes, receiver), in wanted)
+    {
+        return false;
+    }
+    let start = widen_u64(x.start);
+    let end = widen_u64(x.end);
+    let close = match previous_token(in tokens, end) {
+        Option::Some(token) if token_is(in tokens, in bytes, token, in ")") => token,
+        _ => return false,
+    };
+    let comma = significant(in tokens, token_at(in tokens, widen_u64(at.end)));
+    if !token_is(in tokens, in bytes, comma, in ",") {
+        return false;
+    }
+    let value = tokens_start(in tokens, significant(in tokens, comma +% 1));
+    guard let Option::Some(head) = discard_start(in tokens, in bytes, start, end) else {
+        return false;
+    };
+    if has_comment(in tokens, head, value) {
+        return false;
+    }
+    found.push(ElementUse { from: head, to: value, kind: SET_HEAD });
+    found.push(ElementUse { from: tokens_start(in tokens, close), to: end, kind: SET_TAIL });
+    true
+}
+
+// The uses of `subject[index]` in the body of the loop `e`, or nothing when one
+// is more than a scalar read or a whole write, or the body may otherwise change
+// the subject.
+fn element_uses(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    e: ExprNode,
+    index: u32,
+) -> Option[ChunkSeq[ElementUse]] {
+    let length = expr_at(in ast, expr_at(in ast, e.b).b);
+    let subject = expr_at(in ast, length.a).a;
+    let root = root_name(in ast, subject);
+    let wanted = squeeze_expr(in tokens, in bytes, expr_at(in ast, subject));
+    // The element written in `a[i] = v` carries no type of its own, so an
+    // array gives the element type.
+    let receiver = type_of(in world, expr_at(in ast, subject));
+    let element = if is_array(in world, receiver) && world.l.ctx.types.arity(receiver) > 0 {
+        world.l.ctx.types.arg(receiver, 0)
+    } else {
+        none()
+    };
+    let mut found = ChunkSeq::new[ElementUse]();
+    let mut walk = expression_walk(in ast, true);
+    walk.start(e.c);
+    while let Option::Some(id) = walk.next(in ast) {
+        let x = expr_at(in ast, id);
+        if is_element(in ast, in tokens, in bytes, id, index, in wanted) {
+            let ty = if element == none() {
+                type_of(in world, x)
+            } else {
+                element
+            };
+            if !is_scalar(in world, ty) {
+                return Option::None;
+            }
+            let kind = if next_is(in tokens, in bytes, widen_u64(x.end), in "=") {
+                ELEMENT_WRITE
+            } else {
+                ELEMENT_READ
+            };
+            found.push(ElementUse { from: widen_u64(x.start), to: widen_u64(x.end), kind });
+        } else if x.kind == EX_CALL {
+            if element_set(in ast, in tokens, in bytes, x, index, in wanted, inout found) {
+                continue;
+            }
+            for i in 0..list_len(in ast, x.c) {
+                let arg = argument(in ast, x, i);
+                if arg.pass != 0 && root_name(in ast, arg.expr) == root {
+                    return Option::None;
+                }
+            }
+        } else if x.kind == EX_ASSIGN
+            && root_name(in ast, x.b) == root
+            && !is_element(in ast, in tokens, in bytes, x.b, index, in wanted)
+        {
+            return Option::None;
+        }
+    }
+    Option::Some(found)
+}
+
+// `for i in 0..s.len()` whose body only reads `s[i]` loops over `s`, and one
+// that also writes it loops over `inout s`.
+fn index_loop(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    let index = binding(in ast, e.a);
+    if index == none() {
+        return;
+    }
+    let range = expr_at(in ast, e.b);
+    if range.kind != EX_RANGE || range.c != 0 {
+        return;
+    }
+    if !text_is(in squeeze_expr(in tokens, in bytes, expr_at(in ast, range.a)), in "0") {
+        return;
+    }
+    let length = expr_at(in ast, range.b);
+    let name = method(in ast, length);
+    if name == none() || !spells(in ast, name, in "len") || list_len(in ast, length.c) != 0 {
+        return;
+    }
+    let subject = expr_at(in ast, length.a).a;
+    if !is_place(in ast, subject) {
+        return;
+    }
+    let receiver = expr_at(in ast, subject);
+    // An array is offered only as `for x in inout a`.
+    let array = is_array(in world, type_of(in world, receiver));
+    if !array && !has_elements(in world, type_of(in world, receiver)) {
+        return;
+    }
+    let view = slice_view(in world, type_of(in world, receiver));
+    let root = root_name(in ast, subject);
+    guard let Option::Some(elements) = element_uses(
+        in ast,
+        in world,
+        in tokens,
+        in bytes,
+        e,
+        index,
+    ) else {
+        return;
+    };
+    let mut spelled: u64 = 0;
+    let mut writes = false;
+    for x in elements.as_slice() {
+        if x.kind != SET_TAIL {
+            spelled = spelled +% 1;
+        }
+        writes = writes || x.kind == ELEMENT_WRITE || x.kind == SET_HEAD;
+    }
+    if spelled == 0
+        || array && !writes
+        || uses(in ast, e.c, index) != spelled
+        || uses(in ast, e.c, root) != spelled
+    {
+        return;
+    }
+    let item = unused_word(in tokens, in bytes, f);
+    let start = widen_u64(e.start);
+    let end = widen_u64(e.end);
+    let body = expr_at(in ast, e.c);
+    let body_start = widen_u64(body.start);
+    if item.as_bytes().is_empty()
+        || has_comment(in tokens, start, body_start)
+        || !balanced(in bytes, body_start, widen_u64(body.end))
+        || !next_is(in tokens, in bytes, body_start, in "{")
+    {
+        advise(
+            inout checks.found,
+            check_id(CheckedRule::ContainerMath, ContainerCheck::NeedlessRangeLoop),
+            fi,
+            start,
+            end,
+        );
+        return;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    put(inout text, in "for ");
+    put(inout text, in item);
+    put(inout text, in if writes { " in inout " } else { " in " });
+    put_expr(inout text, in bytes, receiver);
+    if !writes {
+        put(inout text, in view);
+    }
+    put(inout text, in " ");
+    let mut at = body_start;
+    while at < widen_u64(body.end) {
+        let mut next = at +% 1;
+        let mut replaced = false;
+        for x in elements.as_slice() {
+            if x.from == at {
+                if x.kind != SET_TAIL {
+                    put(inout text, in item);
+                }
+                if x.kind == SET_HEAD {
+                    put(inout text, in " = ");
+                }
+                next = x.to;
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            put_range(inout text, in bytes, at, next);
+        }
+        at = next;
+    }
+    repair(
+        inout checks,
+        check_id(CheckedRule::ContainerMath, ContainerCheck::NeedlessRangeLoop),
+        fi,
+        start,
+        end,
+        in text.as_slice(),
+    );
+}
+
+// The end of a statement that ends at `end`, with its `;` when it has one.
+fn through_semicolon(in tokens: Tokens, in bytes: Slice[u8], end: u64) -> u64 {
+    let i = significant(in tokens, token_at(in tokens, end));
+    if token_is(in tokens, in bytes, i, in ";") {
+        token_end(in tokens, i)
+    } else {
+        end
+    }
+}
+
+// `for x in s { out.push(x); }` is `out.extend(in s)`.
+// Whether the sequence `name` outlives the function: a parameter, or the value
+// the body ends with. A sequence that is only read would become a copy made to
+// inspect, which L0105 reports, so its loop gets advice alone.
+fn leaves_function(in ast: Ast, f: FnNode, name: u32) -> bool {
+    for i in 0..list_len(in ast, f.params) {
+        if parameter(in ast, f, i).name == name {
+            return true;
+        }
+    }
+    let body = expr_at(in ast, f.body);
+    if body.kind != EX_BLOCK || body.b == none() {
+        return false;
+    }
+    let tail = expr_at(in ast, body.b);
+    tail.kind == EX_NAME && tail.a == name
+}
+
+fn push_loop(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    let item = binding(in ast, e.a);
+    let push = sole(in ast, e.c);
+    if item == none() || push == none() {
+        return;
+    }
+    let call = expr_at(in ast, push);
+    let name = method(in ast, call);
+    if name == none() || !spells(in ast, name, in "push") {
+        return;
+    }
+    let value = sole_argument(in ast, call);
+    if value == none() {
+        return;
+    }
+    let pushed = expr_at(in ast, value);
+    if pushed.kind != EX_NAME
+        || pushed.a != item
+        || !is_scalar(in world, type_of(in world, pushed))
+    {
+        return;
+    }
+    let target = expr_at(in ast, call.a).a;
+    if !is_place(in ast, target) {
+        return;
+    }
+    let out_type = type_of(in world, expr_at(in ast, target));
+    if type_head(in world, out_type) != world.l.ctx.world.k.chunk_seq {
+        return;
+    }
+    let source = expr_at(in ast, e.b);
+    let source_type = type_of(in world, source);
+    let viewed = method(in ast, source) != none()
+        && spells(in ast, method(in ast, source), in "as_slice");
+    let subject = if viewed {
+        expr_at(in ast, source.a).a
+    } else {
+        e.b
+    };
+    if !is_place(in ast, subject) || root_name(in ast, subject) == root_name(in ast, target) {
+        return;
+    }
+    if !has_elements(in world, source_type) {
+        return;
+    }
+    let view = slice_view(in world, source_type);
+    let start = widen_u64(e.start);
+    let end = through_semicolon(in tokens, in bytes, widen_u64(e.end));
+    let mut text = ChunkSeq::new[u8]();
+    put_expr(inout text, in bytes, expr_at(in ast, target));
+    put(inout text, in ".extend(in ");
+    put_expr(inout text, in bytes, source);
+    put(inout text, in view);
+    put(inout text, in ");");
+    if !leaves_function(in ast, f, root_name(in ast, target))
+        || has_comment(in tokens, start, end)
+        || !balanced(in bytes, start, end)
+    {
+        advise(
+            inout checks.found,
+            check_id(CheckedRule::ContainerMath, ContainerCheck::PushInLoop),
+            fi,
+            start,
+            end,
+        );
+    } else {
+        repair(
+            inout checks,
+            check_id(CheckedRule::ContainerMath, ContainerCheck::PushInLoop),
+            fi,
+            start,
+            end,
+            in text.as_slice(),
+        );
+    }
+}
+
+// The boolean a `return true` or `return false` returns.
+fn returned_bool(in ast: Ast, id: u32) -> Option[bool] {
+    if id == none() {
+        return Option::None;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_RETURN {
+        return Option::None;
+    }
+    literal_bool(in ast, e.a)
+}
+
+fn literal_bool(in ast: Ast, id: u32) -> Option[bool] {
+    if id == none() {
+        return Option::None;
+    }
+    let e = expr_at(in ast, id);
+    if e.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let lit = lit_at(in ast, e.a);
+    if lit.kind == LIT_BOOL {
+        Option::Some(lit.bits != 0)
+    } else {
+        Option::None
+    }
+}
+
+fn put_negated(inout o: ChunkSeq[u8], in ast: Ast, in bytes: Slice[u8], e: ExprNode) {
+    if is_unary(in ast, e, in "!") {
+        put_expr(inout o, in bytes, expr_at(in ast, e.b));
+        return;
+    }
+    let equal = is_binary(in ast, e, in "==");
+    if equal || is_binary(in ast, e, in "!=") {
+        put_operand(inout o, in bytes, expr_at(in ast, e.b));
+        put(inout o, in if equal { " != " } else { " == " });
+        put_operand(inout o, in bytes, expr_at(in ast, e.c));
+        return;
+    }
+    put(inout o, in "!");
+    put_operand(inout o, in bytes, e);
+}
+
+// A function body that ends `for x in s { if P { return true; } } false` is
+// `any{ { P } | x in s }`, and the dual is `all{..}`.
+fn quantifier(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout checks: Checks,
+) {
+    let body = expr_at(in ast, f.body);
+    if body.kind != EX_BLOCK {
+        return;
+    }
+    let count = list_len(in ast, body.a);
+    if count == 0 {
+        return;
+    }
+    let last = statement(in ast, body, count -% 1);
+    if last.kind != STMT_EXPR {
+        return;
+    }
+    let looped = expr_at(in ast, last.value);
+    guard let Option::Some(fallback) = literal_bool(in ast, body.b) else {
+        return;
+    };
+    if looped.kind != EX_FOR {
+        return;
+    }
+    let branch = sole(in ast, looped.c);
+    if branch == none() {
+        return;
+    }
+    let test = expr_at(in ast, branch);
+    if test.kind != EX_IF || test.c != none() || exits(in ast, test.a) {
+        return;
+    }
+    guard let Option::Some(found) = returned_bool(in ast, sole(in ast, test.b)) else {
+        return;
+    };
+    if found == fallback {
+        return;
+    }
+    let name = if found { "any" } else { "all" };
+    let check = check_id(
+        CheckedRule::Comprehension,
+        if found {
+            ComprehensionCheck::ManualAny
+        } else {
+            ComprehensionCheck::ManualAll
+        },
+    );
+    let start = widen_u64(looped.start);
+    let end = widen_u64(expr_at(in ast, body.b).end);
+    let text = quantifier_text(in ast, in bytes, looped, test, found);
+    if !imports(in tokens, in bytes, in "core::iter", in name)
+        || has_comment(in tokens, start, end)
+        || !balanced(in bytes, start, end)
+    {
+        advise(inout checks.found, check, fi, start, end);
+    } else {
+        repair(inout checks, check, fi, start, end, in text.as_slice());
+    }
+}
+
+// The byte where the `let mut` before a pattern starts.
+fn let_start(in tokens: Tokens, in bytes: Slice[u8], pattern: u64) -> Option[u64] {
+    let mutable = previous_token(in tokens, pattern)?;
+    if !token_is(in tokens, in bytes, mutable, in "mut") {
+        return Option::None;
+    }
+    let keyword = previous_token(in tokens, tokens_start(in tokens, mutable))?;
+    if !token_is(in tokens, in bytes, keyword, in "let") {
+        return Option::None;
+    }
+    Option::Some(tokens_start(in tokens, keyword))
+}
+
+// How often the tree under `root` assigns or lends `name`.
+fn writes(in ast: Ast, root: u32, name: u32) -> u64 {
+    let mut count: u64 = 0;
+    let mut walk = expression_walk(in ast, true);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_ASSIGN && root_name(in ast, e.b) == name {
+            count = count +% 1;
+        } else if e.kind == EX_CALL {
+            for i in 0..list_len(in ast, e.c) {
+                let arg = argument(in ast, e, i);
+                if arg.pass != 0 && root_name(in ast, arg.expr) == name {
+                    count = count +% 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+// `let mut m = 0; for x in s { if x > m { m = x; } }` is
+// `max{ { x }: u64 | x in s } ?? 0`.
+fn running_maximum(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    block: ExprNode,
+    inout checks: Checks,
+) {
+    let count = list_len(in ast, block.a);
+    for i in 1..count {
+        let start_value = statement(in ast, block, i -% 1);
+        let loop_statement = statement(in ast, block, i);
+        if start_value.kind != STMT_LET
+            || !start_value.mutable
+            || loop_statement.kind != STMT_EXPR
+            || start_value.value == none()
+        {
+            continue;
+        }
+        let best = binding(in ast, start_value.pat);
+        let looped = expr_at(in ast, loop_statement.value);
+        if best == none()
+            || looped.kind != EX_FOR
+            || !text_is(
+                in squeeze_expr(in tokens, in bytes, expr_at(in ast, start_value.value)),
+                in "0",
+            )
+        {
+            continue;
+        }
+        let inner = expr_at(in ast, looped.c);
+        if inner.kind != EX_BLOCK {
+            continue;
+        }
+        // Either `if x > m { m = x; }`, or `let v = f(x);` before it.
+        let mut branch = sole(in ast, looped.c);
+        let mut bound = none();
+        let mut bound_value = none();
+        if list_len(in ast, inner.a) == 2 && inner.b == none() {
+            let first = statement(in ast, inner, 0);
+            let second = statement(in ast, inner, 1);
+            if first.kind == STMT_LET && !first.mutable && second.kind == STMT_EXPR {
+                bound = binding(in ast, first.pat);
+                bound_value = first.value;
+                branch = second.value;
+            }
+        } else if list_len(in ast, inner.a) == 1 && inner.b != none() {
+            let first = statement(in ast, inner, 0);
+            if first.kind == STMT_LET && !first.mutable {
+                bound = binding(in ast, first.pat);
+                bound_value = first.value;
+                branch = inner.b;
+            }
+        }
+        if branch == none() {
+            continue;
+        }
+        let test = expr_at(in ast, branch);
+        if test.kind != EX_IF || test.c != none() {
+            continue;
+        }
+        let condition = expr_at(in ast, test.a);
+        if !is_binary(in ast, condition, in ">") {
+            continue;
+        }
+        let candidate = expr_at(in ast, condition.b);
+        let previous = expr_at(in ast, condition.c);
+        if previous.kind != EX_NAME || previous.a != best {
+            continue;
+        }
+        let ty = type_of(in world, previous);
+        let bits = int_bits(in world, ty);
+        if bits == 0 || is_signed(in world, ty) {
+            continue;
+        }
+        let type_name = unsigned_name(bits);
+        let assignment = sole(in ast, test.b);
+        if assignment == none() || type_name.as_bytes().is_empty() {
+            continue;
+        }
+        let set = expr_at(in ast, assignment);
+        if set.kind != EX_ASSIGN
+            || root_name(in ast, set.b) != best
+            || !same_bytes(
+                in squeeze_expr(in tokens, in bytes, expr_at(in ast, set.c)),
+                in squeeze_expr(in tokens, in bytes, candidate),
+            )
+            || writes(in ast, f.body, best) != 1
+        {
+            continue;
+        }
+        let projection = if bound != none() {
+            if candidate.kind != EX_NAME || candidate.a != bound || bound_value == none() {
+                continue;
+            }
+            bound_value
+        } else {
+            condition.b
+        };
+        if uses(in ast, projection, best) != 0 || exits(in ast, projection) {
+            continue;
+        }
+        let pattern = pat_at(in ast, start_value.pat);
+        let start = match let_start(in tokens, in bytes, widen_u64(pattern.start)) {
+            Option::Some(start) => start,
+            Option::None => continue,
+        };
+        let end = through_semicolon(in tokens, in bytes, widen_u64(looped.end));
+        let mut text = ChunkSeq::new[u8]();
+        put(inout text, in "let ");
+        put_pattern(inout text, in ast, in bytes, start_value.pat);
+        put(inout text, in ": ");
+        put(inout text, in type_name);
+        put(inout text, in " = max{ { ");
+        put_expr(inout text, in bytes, expr_at(in ast, projection));
+        put(inout text, in " }: ");
+        put(inout text, in type_name);
+        put(inout text, in " | ");
+        put_pattern(inout text, in ast, in bytes, looped.a);
+        put(inout text, in " in ");
+        put_expr(inout text, in bytes, expr_at(in ast, looped.b));
+        put(inout text, in " } ?? 0;");
+        if !imports(in tokens, in bytes, in "core::iter", in "max")
+            || has_comment(in tokens, start, end)
+            || !balanced(in bytes, start, end)
+        {
+            advise(
+                inout checks.found,
+                check_id(CheckedRule::Comprehension, ComprehensionCheck::ManualMax),
+                fi,
+                start,
+                end,
+            );
+        } else {
+            repair(
+                inout checks,
+                check_id(CheckedRule::Comprehension, ComprehensionCheck::ManualMax),
+                fi,
+                start,
+                end,
+                in text.as_slice(),
+            );
+        }
+    }
+}
+
+// Whether statement `value` appends to the sequence `name`: a method on it, or
+// a call that takes it first and `inout`. The second is a writer `fmt{}` can
+// call.
+fn append_kind(in ast: Ast, value: u32, name: u32) -> u8 {
+    if value == none() {
+        return 0;
+    }
+    let call = expr_at(in ast, value);
+    if call.kind != EX_CALL {
+        return 0;
+    }
+    let called_method = method(in ast, call);
+    if called_method != none() {
+        let receiver = expr_at(in ast, expr_at(in ast, call.a).a);
+        if receiver.kind == EX_NAME
+            && receiver.a == name
+            && (spells(in ast, called_method, in "push")
+                || spells(in ast, called_method, in "extend")
+                || spells(in ast, called_method, in "extend_from_slice"))
+        {
+            return APPEND_METHOD;
+        }
+        return 0;
+    }
+    if called(in ast, call) == none()
+        || list_len(in ast, call.b) != 0
+        || list_len(in ast, call.c) == 0
+    {
+        return 0;
+    }
+    let first = argument(in ast, call, 0);
+    let target = expr_at(in ast, first.expr);
+    if first.pass != 1 || target.kind != EX_NAME || target.a != name {
+        return 0;
+    }
+    for i in 1..list_len(in ast, call.c) {
+        if uses(in ast, argument(in ast, call, i).expr, name) != 0 {
+            return 0;
+        }
+    }
+    APPEND_WRITER
+}
+
+const APPEND_METHOD: u8 = 1;
+const APPEND_WRITER: u8 = 2;
+
+fn append_run(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    block: ExprNode,
+    inout checks: Checks,
+) {
+    let count = list_len(in ast, block.a);
+    for i in 0..count {
+        let head = statement(in ast, block, i);
+        if head.kind != STMT_LET || !head.mutable || head.value == none() {
+            continue;
+        }
+        let name = binding(in ast, head.pat);
+        let new_value = expr_at(in ast, head.value);
+        if name == none()
+            || !text_is(in squeeze_expr(in tokens, in bytes, new_value), in "ChunkSeq::new[u8]()")
+        {
+            continue;
+        }
+        let mut writes_run: u64 = 0;
+        let mut writers = true;
+        let mut end = widen_u64(new_value.end);
+        let mut calls = ChunkSeq::new[u8]();
+        put(inout calls, in "fmt{ new; ");
+        let mut j = i +% 1;
+        while j < count {
+            let next = statement(in ast, block, j);
+            if next.kind != STMT_EXPR {
+                break;
+            }
+            let kind = append_kind(in ast, next.value, name);
+            if kind == 0 {
+                break;
+            }
+            let call = expr_at(in ast, next.value);
+            if kind == APPEND_WRITER {
+                if writes_run != 0 {
+                    put(inout calls, in ", ");
+                }
+                put_expr(inout calls, in bytes, expr_at(in ast, call.a));
+                put(inout calls, in "(");
+                let first = expr_at(in ast, argument(in ast, call, 0).expr);
+                let comma = significant(in tokens, token_at(in tokens, widen_u64(first.end)));
+                if token_is(in tokens, in bytes, comma, in ",") {
+                    let rest = significant(in tokens, comma +% 1);
+                    let from = tokens_start(in tokens, rest);
+                    let to = widen_u64(call.end);
+                    if from +% 1 < to {
+                        put_range(inout calls, in bytes, from, to -% 1);
+                    }
+                }
+                put(inout calls, in ")");
+            } else {
+                writers = false;
+            }
+            writes_run = writes_run +% 1;
+            end = through_semicolon(in tokens, in bytes, widen_u64(call.end));
+            j = j +% 1;
+        }
+        if writes_run < MIN_FMT_WRITES {
+            continue;
+        }
+        put(inout calls, in " };");
+        let start = widen_u64(new_value.start);
+        if !writers
+            || !imports(in tokens, in bytes, in "std/fmt", in "fmt")
+            || has_comment(in tokens, start, end)
+            || !balanced(in bytes, start, end)
+        {
+            advise(
+                inout checks.found,
+                check_id(CheckedRule::Comprehension, ComprehensionCheck::UnfoldedFmtAppend),
+                fi,
+                start,
+                end,
+            );
+        } else {
+            repair(
+                inout checks,
+                check_id(CheckedRule::Comprehension, ComprehensionCheck::UnfoldedFmtAppend),
+                fi,
+                start,
+                end,
+                in calls.as_slice(),
+            );
+        }
+    }
+}
+
+// The type of a base that only has its fields read: a place records its own
+// type only where it is read whole.
+fn place_type(in ast: Ast, in world: LintWorld, f: FnNode, id: u32) -> u32 {
+    let e = expr_at(in ast, id);
+    let ty = type_of(in world, e);
+    if ty != none() || e.kind != EX_NAME {
+        return ty;
+    }
+    for i in 0..list_len(in ast, f.params) {
+        if parameter(in ast, f, i).name == e.a {
+            let function = lint_name_bytes(in ast, f.name);
+            return lint_checked_parameter_type(in world, in function.as_slice(), i);
+        }
+    }
+    read_type(in ast, in world, f.body, e.a)
+}
+
+// A struct literal that copies most of its fields from one value spells them
+// `..base`.
+fn partial_base(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    e: ExprNode,
+    inout found: ChunkSeq[IdiomFinding],
+) {
+    let fields = list_len(in ast, e.b) / PAIR_WORDS;
+    let mut copied: u64 = 0;
+    let mut base = none();
+    let mut base_text = ChunkSeq::new[u8]();
+    for i in 0..fields {
+        let label = list_at(in ast, e.b, i *% PAIR_WORDS);
+        let value = list_at(in ast, e.b, (i *% PAIR_WORDS) +% PAIR_SECOND);
+        if spells(in ast, label, in STRUCT_BASE) {
+            return;
+        }
+        let field = expr_at(in ast, value);
+        let spelled = lint_name_bytes(in ast, label);
+        if field.kind == EX_FIELD && is_place(in ast, field.a) {
+            let selected = lint_name_bytes(in ast, field.b);
+            let holder = squeeze_expr(in tokens, in bytes, expr_at(in ast, field.a));
+            if same_bytes(in selected, in spelled)
+                && (base == none() || same_bytes(in holder, in base_text))
+            {
+                base = field.a;
+                base_text = holder;
+                copied = copied +% 1;
+                continue;
+            }
+        }
+        if writes_through_calls(in ast, value) {
+            return;
+        }
+    }
+    if copied < MIN_COPIED_FIELDS || copied >= fields || copied *% 2 <= fields {
+        return;
+    }
+    let source = expr_at(in ast, base);
+    let ty = place_type(in ast, in world, f, base);
+    if !is_copy(in world, ty) || ty != type_of(in world, e) {
+        return;
+    }
+    // Advice only: lint declines typed rules for a module with a struct
+    // update, so no rewrite to one passes the recheck.
+    advise(
+        inout found,
+        check_id(CheckedRule::RedundantFlow, FlowCheck::CopiedUnchangedFields),
+        fi,
+        widen_u64(e.start),
+        widen_u64(e.end),
+    );
+}
+
+// Adds the names the pattern `id` binds to `names`, in source order.
+fn collect_names(in ast: Ast, id: u32, inout names: ChunkSeq[u32]) {
+    if id == none() {
+        return;
+    }
+    let p = pat_at(in ast, id);
+    if p.kind == PAT_BIND {
+        names.push(p.a);
+    } else if p.kind == PAT_TUPLE {
+        for i in 0..list_len(in ast, p.a) {
+            collect_names(in ast, list_at(in ast, p.a, i), inout names);
+        }
+    } else if p.kind == PAT_CONSTRUCTOR {
+        for i in 0..list_len(in ast, p.b) / PAIR_WORDS {
+            let sub = list_at(in ast, p.b, (i *% PAIR_WORDS) +% PAIR_SECOND);
+            collect_names(in ast, sub, inout names);
+        }
+    }
+}
+
+fn pattern_names(in ast: Ast, root: u32) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    collect_names(in ast, root, inout names);
+    names
+}
+
+// The type `body` reads `name` at, or `none()` when it does not read it.
+fn read_type(in ast: Ast, in world: LintWorld, body: u32, name: u32) -> u32 {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_NAME && e.a == name {
+            return type_of(in world, e);
+        }
+    }
+    none()
+}
+
+fn has_name(in names: ChunkSeq[u32], name: u32) -> bool {
+    for n in names.as_slice() {
+        if n == name {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether arm `pattern => body` can join the arm before it as an alternative.
+fn alternative(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    arms: u32,
+    head: u64,
+    next: u64,
+) -> bool {
+    let first_pattern = list_at(in ast, arms, head *% PAIR_WORDS);
+    let first_body = list_at(in ast, arms, (head *% PAIR_WORDS) +% PAIR_SECOND);
+    let pattern = list_at(in ast, arms, next *% PAIR_WORDS);
+    let body = list_at(in ast, arms, (next *% PAIR_WORDS) +% PAIR_SECOND);
+    if body == first_body || !plain_arm(in ast, in tokens, in bytes, pattern, body) {
+        return false;
+    }
+    if !same_bytes(
+        in squeeze_expr(in tokens, in bytes, expr_at(in ast, first_body)),
+        in squeeze_expr(in tokens, in bytes, expr_at(in ast, body)),
+    ) {
+        return false;
+    }
+    let left = pattern_names(in ast, first_pattern);
+    let right = pattern_names(in ast, pattern);
+    if left.len() != right.len() {
+        return false;
+    }
+    for name in left.as_slice() {
+        if !has_name(in right, name) {
+            return false;
+        }
+        let ty = read_type(in ast, in world, first_body, name);
+        if ty == none() || ty != read_type(in ast, in world, body, name) {
+            return false;
+        }
+    }
+    true
+}
+
+// An arm with a constructor or literal pattern and no guard.
+fn plain_arm(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    pattern: u32,
+    body: u32,
+) -> bool {
+    let p = pat_at(in ast, pattern);
+    if p.kind != PAT_CONSTRUCTOR && p.kind != PAT_LITERAL {
+        return false;
+    }
+    let value = expr_at(in ast, body);
+    if value.kind == EX_LITERAL {
+        return false;
+    }
+    let start = widen_u64(p.end);
+    let end = widen_u64(value.start);
+    if start > end || !text_is(in squeeze(in tokens, in bytes, start, end), in "=>") {
+        return false;
+    }
+    match previous_token(in tokens, widen_u64(p.start)) {
+        Option::Some(i) => !token_is(in tokens, in bytes, i, in "|"),
+        Option::None => false,
+    }
+}
+
+fn or_arms(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    let arms = list_len(in ast, e.b) / PAIR_WORDS;
+    let mut head: u64 = 0;
+    while head < arms {
+        let pattern = list_at(in ast, e.b, head *% PAIR_WORDS);
+        let body = list_at(in ast, e.b, (head *% PAIR_WORDS) +% PAIR_SECOND);
+        let mut next = head +% 1;
+        if plain_arm(in ast, in tokens, in bytes, pattern, body) {
+            while next < arms
+                && alternative(in ast, in world, in tokens, in bytes, e.b, head, next)
+            {
+                next = next +% 1;
+            }
+        }
+        if next > head +% 1 {
+            let mut text = ChunkSeq::new[u8]();
+            for i in head..next {
+                if i != head {
+                    put(inout text, in " | ");
+                }
+                put_pattern(inout text, in ast, in bytes, list_at(in ast, e.b, i *% PAIR_WORDS));
+            }
+            put(inout text, in " => ");
+            put_expr(inout text, in bytes, expr_at(in ast, body));
+            let start = widen_u64(pat_at(in ast, pattern).start);
+            let last = list_at(in ast, e.b, ((next -% 1) *% PAIR_WORDS) +% PAIR_SECOND);
+            let end = widen_u64(expr_at(in ast, last).end);
+            if has_comment(in tokens, start, end) || !balanced(in bytes, start, end) {
+                advise(
+                    inout checks.found,
+                    check_id(CheckedRule::RedundantFlow, FlowCheck::MatchSameArms),
+                    fi,
+                    start,
+                    end,
+                );
+            } else {
+                repair(
+                    inout checks,
+                    check_id(CheckedRule::RedundantFlow, FlowCheck::MatchSameArms),
+                    fi,
+                    start,
+                    end,
+                    in text.as_slice(),
+                );
+            }
+        }
+        head = next;
+    }
+}
+
+// A literal, or a byte or character literal, which lowers to a widening of one.
+fn constant(in bytes: Slice[u8], e: ExprNode) -> bool {
+    if e.kind == EX_LITERAL {
+        return true;
+    }
+    let start = widen_u64(e.start);
+    if start >= bytes.len() {
+        return false;
+    }
+    let head = bytes[start..(start +% 1)];
+    head.eq(in "'".as_bytes())
+        || (head.eq(in "b".as_bytes())
+            && start +% 1 < bytes.len()
+            && bytes[(start +% 1)..(start +% 2)].eq(in "'".as_bytes()))
+}
+
+// The name and literal bound of `c >= low` (`lower`) or `c <= high`, written
+// either way round.
+fn range_bound(in ast: Ast, in bytes: Slice[u8], e: ExprNode, lower: bool) -> Option[(u32, u32)] {
+    let forward = if lower { ">=" } else { "<=" };
+    let backward = if lower { "<=" } else { ">=" };
+    if is_binary(in ast, e, in forward) {
+        let subject = expr_at(in ast, e.b);
+        if subject.kind == EX_NAME && constant(in bytes, expr_at(in ast, e.c)) {
+            return Option::Some((e.b, e.c));
+        }
+    } else if is_binary(in ast, e, in backward) {
+        let subject = expr_at(in ast, e.c);
+        if subject.kind == EX_NAME && constant(in bytes, expr_at(in ast, e.b)) {
+            return Option::Some((e.c, e.b));
+        }
+    }
+    Option::None
+}
+
+// `(c >= a && c <= b) || (c >= d && c <= e)` matches `c` against ranges.
+fn range_chain(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    if !is_binary(in ast, e, in "||") {
+        return;
+    }
+    let mut subject = none();
+    let mut ranges: u64 = 0;
+    let mut patterns = ChunkSeq::new[u8]();
+    let mut subject_text = ChunkSeq::new[u8]();
+    let operands = disjuncts(in ast, e);
+    for node in operands.as_slice() {
+        if !is_binary(in ast, node, in "&&") {
+            return;
+        }
+        let (name, low) = match range_bound(in ast, in bytes, expr_at(in ast, node.b), true) {
+            Option::Some(bound) => bound,
+            Option::None => return,
+        };
+        let (other, high) = match range_bound(in ast, in bytes, expr_at(in ast, node.c), false) {
+            Option::Some(bound) => bound,
+            Option::None => return,
+        };
+        let symbol = expr_at(in ast, name).a;
+        if expr_at(in ast, other).a != symbol || (subject != none() && subject != symbol) {
+            return;
+        }
+        if subject == none() {
+            subject = symbol;
+            let value = expr_at(in ast, name);
+            if int_bits(in world, type_of(in world, value)) == 0 {
+                return;
+            }
+            put_expr(inout subject_text, in bytes, value);
+        }
+        if ranges != 0 {
+            put(inout patterns, in " | ");
+        }
+        put_expr(inout patterns, in bytes, expr_at(in ast, low));
+        put(inout patterns, in "..=");
+        put_expr(inout patterns, in bytes, expr_at(in ast, high));
+        ranges = ranges +% 1;
+    }
+    let start = widen_u64(e.start);
+    let end = widen_u64(e.end);
+    if ranges < MIN_RANGES {
+        return;
+    }
+    // A longer chain reports once, at its outermost `||`.
+    for found in checks.found.as_slice() {
+        if found.code == check_id(CheckedRule::RedundantFlow, FlowCheck::ComparisonRangeChain)
+            && found.start <= start
+            && end <= found.end
+        {
+            return;
+        }
+    }
+    let mut text = ChunkSeq::new[u8]();
+    put(inout text, in "match ");
+    text.extend(in subject_text.as_slice());
+    put(inout text, in " { ");
+    text.extend(in patterns.as_slice());
+    put(inout text, in " => true, _ => false }");
+    let (from, to) = grouped(in tokens, in bytes, start, end);
+    let mut wide = e;
+    wide.start = wrapping_u32(from);
+    wide.end = wrapping_u32(to);
+    replace_expr(
+        inout checks,
+        in tokens,
+        in bytes,
+        check_id(CheckedRule::RedundantFlow, FlowCheck::ComparisonRangeChain),
+        fi,
+        wide,
+        in text,
+    );
+}
+
+// The checks that look at a whole function body.
+pub fn rewrite_function(
+    in ast: Ast,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout checks: Checks,
+) {
+    quantifier(in ast, in tokens, in bytes, f, fi, inout checks);
+}
+
+pub fn rewrite_expression(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    e: ExprNode,
+    inout checks: Checks,
+) {
+    if e.kind == EX_CALL {
+        conversion_call(in ast, in world, in tokens, in bytes, fi, e, inout checks);
+        saturating_call(in ast, in tokens, in bytes, fi, e, inout checks);
+        checked_read(in ast, in world, in tokens, in bytes, fi, e, inout checks);
+    } else if e.kind == EX_IF {
+        clamp_cast(in ast, in world, in tokens, in bytes, fi, e, inout checks);
+        guarded_index(in ast, in world, in tokens, in bytes, fi, e, inout checks);
+    } else if e.kind == EX_BINARY {
+        complement(in ast, in world, in tokens, in bytes, fi, e, inout checks);
+        range_chain(in ast, in world, in tokens, in bytes, fi, e, inout checks);
+    } else if e.kind == EX_ASSIGN {
+        compound_assignment(in ast, in world, in tokens, in bytes, fi, e, inout checks);
+    } else if e.kind == EX_FOR {
+        index_loop(in ast, in world, in tokens, in bytes, f, fi, e, inout checks);
+        push_loop(in ast, in world, in tokens, in bytes, f, fi, e, inout checks);
+    } else if e.kind == EX_BLOCK {
+        running_maximum(in ast, in world, in tokens, in bytes, f, fi, e, inout checks);
+        append_run(in ast, in tokens, in bytes, fi, e, inout checks);
+    } else if e.kind == EX_STRUCT {
+        partial_base(in ast, in world, in tokens, in bytes, f, fi, e, inout checks.found);
+    } else if e.kind == EX_MATCH {
+        or_arms(in ast, in world, in tokens, in bytes, fi, e, inout checks);
+    }
+}

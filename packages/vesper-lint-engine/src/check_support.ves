@@ -1,0 +1,549 @@
+// What the Vesper-specific checks (`check_rewrites`, `check_modes`,
+// `check_advice`) share: the finding and repair table, source text and token
+// tests, and the syntax and type questions they ask.
+use @vesper-std/arena::idx_from_raw;
+use @vesper/ast::{
+    ArgNode,
+    Ast,
+    EX_BINARY,
+    EX_CALL,
+    EX_FIELD,
+    EX_LITERAL,
+    EX_NAME,
+    EX_UNARY,
+    ExprNode,
+    FnNode,
+    ParamNode,
+    StmtNode,
+    expr_at,
+    list_at,
+    list_len,
+    none,
+};
+use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::world::{bounds_new, read_mode};
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/front::Tokens;
+use @vesper/front::kinds::{k_block_comment, k_comment, k_whitespace};
+use @vesper/front::lex::token_end;
+use self::idioms::{IdiomFinding, expression_walk, token_at, token_kind, tokens_start, trivia};
+
+// The first finding variant of these checks. The variants below it belong to
+// the other rule families that share a code.
+pub const EX_STRUCT: u8 = 4;
+pub const EX_BLOCK: u8 = 5;
+pub const EX_INDEX: u8 = 8;
+pub const EX_TRY: u8 = 9;
+pub const EX_ASSIGN: u8 = 12;
+pub const EX_IF: u8 = 13;
+pub const EX_MATCH: u8 = 14;
+pub const EX_CLOSURE: u8 = 15;
+pub const EX_HANDLE: u8 = 16;
+pub const EX_LOOP: u8 = 17;
+pub const EX_FOR: u8 = 18;
+pub const EX_RANGE: u8 = 19;
+pub const EX_BREAK: u8 = 20;
+pub const EX_RETURN: u8 = 21;
+pub const EX_CONTINUE: u8 = 22;
+pub const PAT_WILD: u8 = 1;
+pub const PAT_BIND: u8 = 2;
+pub const PAT_LITERAL: u8 = 3;
+pub const PAT_TUPLE: u8 = 4;
+pub const STMT_LET: u8 = 1;
+pub const STMT_EXPR: u8 = 2;
+pub const PAIR_WORDS: u64 = 2;
+pub const PAIR_SECOND: u64 = 1;
+const LPAREN: u8 = 40;
+const RPAREN: u8 = 41;
+const LBRACKET: u8 = 91;
+const RBRACKET: u8 = 93;
+const LBRACE: u8 = 123;
+const RBRACE: u8 = 125;
+pub const U8_BITS: u64 = 8;
+pub const U16_BITS: u64 = 16;
+pub const U32_BITS: u64 = 32;
+pub const U64_BITS: u64 = 64;
+const U128_BITS: u64 = 128;
+// The item kind of a struct or enum declaration.
+pub const ITEM_ADT: u8 = 1;
+
+pub copy struct Repair {
+    start: u64,
+    check: u64,
+    // The source span the text replaces.
+    from: u64,
+    to: u64,
+    text_start: u64,
+    text_end: u64,
+}
+
+// The findings of the checks, and the replacement text of those that have one.
+pub struct Checks {
+    found: ChunkSeq[IdiomFinding],
+    repairs: ChunkSeq[Repair],
+    text: ChunkSeq[u8],
+}
+
+pub fn checks_new() -> Checks {
+    Checks {
+        found: ChunkSeq::new[IdiomFinding](),
+        repairs: ChunkSeq::new[Repair](),
+        text: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn advise(inout found: ChunkSeq[IdiomFinding], check: u64, fi: u64, start: u64, end: u64) {
+    found.push(IdiomFinding { code: check, function_index: fi, start, end, variant: 0 });
+}
+
+// A finding whose span `[start, end)` is replaced by `text`.
+pub fn repair(
+    inout checks: Checks,
+    check: u64,
+    fi: u64,
+    start: u64,
+    end: u64,
+    in text: Slice[u8],
+) {
+    repair_span(inout checks, check, fi, start, end, start, end, in text);
+}
+
+// A finding at `[start, end)` whose repair replaces `[from, to)` by `text`.
+pub fn repair_span(
+    inout checks: Checks,
+    check: u64,
+    fi: u64,
+    start: u64,
+    end: u64,
+    from: u64,
+    to: u64,
+    in text: Slice[u8],
+) {
+    let text_start = checks.text.len();
+    checks.text.extend(in text);
+    checks.repairs.push(
+        Repair { start, check, from, to, text_start, text_end: checks.text.len() },
+    );
+    advise(inout checks.found, check, fi, start, end);
+}
+
+pub fn put(inout o: ChunkSeq[u8], in text: Str) {
+    o.extend(in text.as_bytes());
+}
+
+pub fn put_range(inout o: ChunkSeq[u8], in bytes: Slice[u8], start: u64, end: u64) {
+    if start <= end && end <= bytes.len() {
+        o.extend(in bytes[start..end]);
+    }
+}
+
+pub fn put_expr(inout o: ChunkSeq[u8], in bytes: Slice[u8], e: ExprNode) {
+    put_range(inout o, in bytes, widen_u64(e.start), widen_u64(e.end));
+}
+
+// An operand of a new operator: parenthesized unless it binds tighter than
+// every operator.
+pub fn put_operand(inout o: ChunkSeq[u8], in bytes: Slice[u8], e: ExprNode) {
+    if atomic(e) {
+        put_expr(inout o, in bytes, e);
+    } else {
+        o.push(LPAREN);
+        put_expr(inout o, in bytes, e);
+        o.push(RPAREN);
+    }
+}
+
+pub fn atomic(e: ExprNode) -> bool {
+    e.kind == EX_NAME
+        || e.kind == EX_LITERAL
+        || e.kind == EX_CALL
+        || e.kind == EX_FIELD
+        || e.kind == EX_INDEX
+}
+
+// The index of the first significant token at or after `at`.
+pub fn significant(in tokens: Tokens, at: u64) -> u64 {
+    let mut i = at;
+    while i < tokens.start.len() && trivia(token_kind(in tokens, i)) {
+        i = i +% 1;
+    }
+    i
+}
+
+pub fn token_is(in tokens: Tokens, in bytes: Slice[u8], i: u64, in text: Str) -> bool {
+    if i >= tokens.start.len() {
+        return false;
+    }
+    let lo = tokens_start(in tokens, i);
+    let hi = token_end(in tokens, i);
+    lo <= hi && hi <= bytes.len() && bytes[lo..hi].eq(in text.as_bytes())
+}
+
+// Whether the first significant token at or after byte `at` is `text`.
+pub fn next_is(in tokens: Tokens, in bytes: Slice[u8], at: u64, in text: Str) -> bool {
+    let i = significant(in tokens, token_at(in tokens, at));
+    token_is(in tokens, in bytes, i, in text)
+}
+
+// The last significant token before byte `at`.
+pub fn previous_token(in tokens: Tokens, at: u64) -> Option[u64] {
+    let mut i = token_at(in tokens, at);
+    while i > 0 {
+        i = i -% 1;
+        if !trivia(token_kind(in tokens, i)) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+pub fn has_comment(in tokens: Tokens, start: u64, end: u64) -> bool {
+    let mut i = token_at(in tokens, start);
+    while i < tokens.start.len() && tokens_start(in tokens, i) < end {
+        let kind = token_kind(in tokens, i);
+        if kind == k_comment() || kind == k_block_comment() {
+            return true;
+        }
+        i = i +% 1;
+    }
+    false
+}
+
+// Whether the brackets in `[start, end)` pair up, so the text can move. A
+// node's span can begin or end inside a grouping.
+pub fn balanced(in bytes: Slice[u8], start: u64, end: u64) -> bool {
+    if start > end || end > bytes.len() {
+        return false;
+    }
+    let mut depth: u64 = 0;
+    let mut quoted = false;
+    let mut i = start;
+    while i < end {
+        let b = bytes[i..(i +% 1)];
+        if b.eq(in "\"".as_bytes()) {
+            quoted = !quoted;
+        } else if quoted {
+            if b.eq(in "\\".as_bytes()) {
+                i = i +% 1;
+            }
+        } else if b.eq(in "(".as_bytes()) || b.eq(in "[".as_bytes()) || b.eq(in "{".as_bytes()) {
+            depth = depth +% 1;
+        } else if b.eq(in ")".as_bytes()) || b.eq(in "]".as_bytes()) || b.eq(in "}".as_bytes()) {
+            if depth == 0 {
+                return false;
+            }
+            depth = depth -% 1;
+        }
+        i = i +% 1;
+    }
+    depth == 0
+}
+
+// The significant tokens of `[start, end)` run together.
+pub fn squeeze(in tokens: Tokens, in bytes: Slice[u8], start: u64, end: u64) -> ChunkSeq[u8] {
+    let mut o = ChunkSeq::new[u8]();
+    let mut i = token_at(in tokens, start);
+    while i < tokens.start.len() && tokens_start(in tokens, i) < end {
+        if !trivia(token_kind(in tokens, i)) {
+            put_range(inout o, in bytes, tokens_start(in tokens, i), token_end(in tokens, i));
+        }
+        i = i +% 1;
+    }
+    o
+}
+
+pub fn squeeze_expr(in tokens: Tokens, in bytes: Slice[u8], e: ExprNode) -> ChunkSeq[u8] {
+    squeeze(in tokens, in bytes, widen_u64(e.start), widen_u64(e.end))
+}
+
+pub fn text_is(in text: ChunkSeq[u8], in expected: Str) -> bool {
+    text.as_slice().eq(in expected.as_bytes())
+}
+
+pub fn same_bytes(in a: ChunkSeq[u8], in b: ChunkSeq[u8]) -> bool {
+    a.as_slice().eq(in b.as_slice())
+}
+
+pub fn contains(in bytes: Slice[u8], in word: Slice[u8]) -> bool {
+    let n = word.len();
+    if n == 0 || n > bytes.len() {
+        return false;
+    }
+    for i in 0..((bytes.len() -% n) +% 1) {
+        if bytes[i..(i +% n)].eq(in word) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a whole-word token spells `name` somewhere in `[start, end)`.
+pub fn mentions(
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    start: u64,
+    end: u64,
+    in name: Slice[u8],
+) -> u64 {
+    let mut count: u64 = 0;
+    let mut i = token_at(in tokens, start);
+    while i < tokens.start.len() && tokens_start(in tokens, i) < end {
+        let lo = tokens_start(in tokens, i);
+        let hi = token_end(in tokens, i);
+        if lo <= hi && hi <= bytes.len() && bytes[lo..hi].eq(in name) {
+            count = count +% 1;
+        }
+        i = i +% 1;
+    }
+    count
+}
+
+// Whether the module imports `name` from `path`, as in
+// `use @vesper-std/core::iter::{all, any};`.
+pub fn imports(in tokens: Tokens, in bytes: Slice[u8], in path: Str, in name: Str) -> bool {
+    let mut i: u64 = 0;
+    while i < tokens.start.len() {
+        if token_is(in tokens, in bytes, i, in "use") {
+            let mut j = i;
+            while j < tokens.start.len() && !token_is(in tokens, in bytes, j, in ";") {
+                j = j +% 1;
+            }
+            let lo = tokens_start(in tokens, i);
+            let hi = tokens_start(in tokens, j);
+            if hi <= bytes.len() && lo <= hi {
+                let line = squeeze(in tokens, in bytes, lo, hi);
+                if contains(in line.as_slice(), in path.as_bytes())
+                    && mentions(in tokens, in bytes, lo, hi, in name.as_bytes()) != 0
+                {
+                    return true;
+                }
+            }
+            i = j;
+        }
+        i = i +% 1;
+    }
+    false
+}
+
+pub fn statement(in ast: Ast, block: ExprNode, i: u64) -> StmtNode {
+    ast.stmts.get_or(
+        idx_from_raw[StmtNode](list_at(in ast, block.a, i)),
+        StmtNode { kind: 0, pat: none(), ty: none(), value: none(), mutable: false },
+    )
+}
+
+pub fn argument(in ast: Ast, call: ExprNode, i: u64) -> ArgNode {
+    ast.args.get_or(
+        idx_from_raw[ArgNode](list_at(in ast, call.c, i)),
+        ArgNode { pass: 0, explicit: false, expr: none(), projections: 0 },
+    )
+}
+
+pub fn parameter(in ast: Ast, f: FnNode, i: u64) -> ParamNode {
+    ast.params.get_or(
+        idx_from_raw[ParamNode](list_at(in ast, f.params, i)),
+        ParamNode {
+            name: none(),
+            pass: 0,
+            projections: none(),
+            projection_passes: none(),
+            ty: none(),
+            start: 0,
+            end: 0,
+        },
+    )
+}
+
+pub fn spells(in ast: Ast, sym: u32, in text: Str) -> bool {
+    let name = lint_name_bytes(in ast, sym);
+    name.as_slice().eq(in text.as_bytes())
+}
+
+pub fn starts_with(in ast: Ast, sym: u32, in prefix: Str) -> bool {
+    let name = lint_name_bytes(in ast, sym);
+    let want = prefix.as_bytes();
+    name.len() >= want.len() && name[0..want.len()].eq(in want)
+}
+
+// The name a call expression calls, or `none()` for any other callee.
+pub fn called(in ast: Ast, e: ExprNode) -> u32 {
+    if e.kind != EX_CALL {
+        return none();
+    }
+    let callee = expr_at(in ast, e.a);
+    if callee.kind == EX_NAME {
+        callee.a
+    } else {
+        none()
+    }
+}
+
+// The method name of a `receiver.method(..)` call, or `none()`.
+pub fn method(in ast: Ast, e: ExprNode) -> u32 {
+    if e.kind != EX_CALL {
+        return none();
+    }
+    let callee = expr_at(in ast, e.a);
+    if callee.kind == EX_FIELD {
+        callee.b
+    } else {
+        none()
+    }
+}
+
+// Whether `id` is a name, or fields of a name.
+pub fn is_place(in ast: Ast, id: u32) -> bool {
+    let mut at = id;
+    while at != none() {
+        let e = expr_at(in ast, at);
+        if e.kind == EX_NAME {
+            return true;
+        }
+        if e.kind != EX_FIELD {
+            return false;
+        }
+        at = e.a;
+    }
+    false
+}
+
+pub fn root_name(in ast: Ast, id: u32) -> u32 {
+    let mut at = id;
+    while at != none() {
+        let e = expr_at(in ast, at);
+        if e.kind == EX_NAME {
+            return e.a;
+        }
+        if e.kind != EX_FIELD && e.kind != EX_INDEX {
+            return none();
+        }
+        at = e.a;
+    }
+    none()
+}
+
+// How often the tree under `root` names `name`.
+pub fn uses(in ast: Ast, root: u32, name: u32) -> u64 {
+    let mut count: u64 = 0;
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_NAME && e.a == name {
+            count = count +% 1;
+        }
+    }
+    count
+}
+
+// Whether the tree under `root` can leave it early.
+pub fn exits(in ast: Ast, root: u32) -> bool {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_RETURN || e.kind == EX_BREAK || e.kind == EX_CONTINUE || e.kind == EX_TRY {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a call under `root` lends or takes one of its arguments.
+pub fn writes_through_calls(in ast: Ast, root: u32) -> bool {
+    let mut walk = expression_walk(in ast, false);
+    walk.start(root);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind == EX_ASSIGN {
+            return true;
+        }
+        if e.kind == EX_CALL {
+            for i in 0..list_len(in ast, e.c) {
+                if argument(in ast, e, i).pass != 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// The checked type of an expression, or `none()`.
+pub fn type_of(in world: LintWorld, e: ExprNode) -> u32 {
+    world.l.ctx.world.expr_type(widen_u64(e.start), widen_u64(e.end))
+}
+
+// The type constructor's name of `ty`, or 0 when `ty` is not a named type.
+pub fn type_head(in world: LintWorld, ty: u32) -> u32 {
+    if ty == none() {
+        return 0;
+    }
+    let node = world.l.ctx.types.node(ty);
+    if node.kind == TyKind::Named {
+        node.name
+    } else {
+        0
+    }
+}
+
+pub fn is_array(in world: LintWorld, ty: u32) -> bool {
+    ty != none() && world.l.ctx.types.node(ty).kind == TyKind::Tuple
+}
+
+// The width of an integer type, or 0 for any other type.
+pub fn int_bits(in world: LintWorld, ty: u32) -> u64 {
+    let name = type_head(in world, ty);
+    let k = world.l.ctx.world.k;
+    if name == 0 {
+        0
+    } else if name == k.u8_ || name == k.i8_ {
+        U8_BITS
+    } else if name == k.u16_ || name == k.i16_ {
+        U16_BITS
+    } else if name == k.u32_ || name == k.i32_ {
+        U32_BITS
+    } else if name == k.u64_ || name == k.i64_ || name == k.usize_ || name == k.isize_ {
+        U64_BITS
+    } else if name == k.u128_ || name == k.i128_ {
+        U128_BITS
+    } else {
+        0
+    }
+}
+
+pub fn is_signed(in world: LintWorld, ty: u32) -> bool {
+    let name = type_head(in world, ty);
+    let k = world.l.ctx.world.k;
+    name != 0
+        && (name == k.i8_
+            || name == k.i16_
+            || name == k.i32_
+            || name == k.i64_
+            || name == k.isize_
+            || name == k.i128_)
+}
+
+pub fn is_scalar(in world: LintWorld, ty: u32) -> bool {
+    let name = type_head(in world, ty);
+    let k = world.l.ctx.world.k;
+    int_bits(in world, ty) != 0
+        || (name != 0 && (name == k.bool_ || name == k.f32_ || name == k.f64_))
+}
+
+pub fn is_copy(in world: LintWorld, ty: u32) -> bool {
+    if ty == none() {
+        return false;
+    }
+    let bounds = bounds_new();
+    read_mode(in world.l.ctx.types, in world.l.ctx.names, in world.l.ctx.world, ty, in bounds)
+        == TyMode::Copy
+}
+
+pub fn is_binary(in ast: Ast, e: ExprNode, in op: Str) -> bool {
+    e.kind == EX_BINARY && spells(in ast, e.a, in op)
+}
+
+pub fn is_unary(in ast: Ast, e: ExprNode, in op: Str) -> bool {
+    e.kind == EX_UNARY && spells(in ast, e.a, in op)
+}

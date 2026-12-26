@@ -20,6 +20,7 @@ its input (capability ceiling `Fail`, `Alloc`). `@vesper/stage2`,
 | `src/floats.ves` | Float intrinsics: math, conversions and bit reinterpretation |
 | `src/intrinsics.ves` | Integer and place intrinsics (`wrapping_*`, rotations, `swap`, `replace`) |
 | `src/vectors.ves` | The reserved `Vec::`, `Mask::` and `Isa::` intrinsics |
+| `src/tiled.ves` | `TiledSeq`: constructors, operations, tile loads and the signature rule (E1504) |
 | `src/fact_domain.ves` | The integer fact domain shared with `@vesper/stage2`'s fact walk |
 | `src/opfacts.ves` | Operations that may raise `Fail[RuntimeError]` or `Fail[ArithOverflow]` |
 | `src/callfacts.ves` | Result ranges of calls, which bound a call's value for `opfacts.ves` |

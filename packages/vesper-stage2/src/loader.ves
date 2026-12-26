@@ -1641,30 +1641,29 @@ fn generated_path_conflicts(in mods: Slice[ModEntry], in segs: Slice[ChunkSeq[u8
         if existing.pkg != 0 || existing.segs.is_empty() {
             continue;
         }
-        let shared = if existing.segs.len() < segs.len() {
-            existing.segs.len()
-        } else {
-            segs.len()
-        };
-        let mut overlap = true;
-        for i in 0..shared {
-            let same = match existing.segs.try_get(i) {
-                Option::Some(a) => match segs.try_get(i) {
-                    Option::Some(b) => same_seg(in a, in b),
-                    Option::None => return true,
-                },
-                Option::None => return true,
-            };
-            if !same {
-                overlap = false;
-                break;
-            }
-        }
-        if overlap {
+        if segs_share_start(in existing.segs.as_slice(), in segs) {
             return true;
         }
     }
     false
+}
+
+// Whether the paths `a` and `b` agree in as many segments as both have.
+fn segs_share_start(in a: Slice[ChunkSeq[u8]], in b: Slice[ChunkSeq[u8]]) -> bool {
+    let shared = if a.len() < b.len() { a.len() } else { b.len() };
+    for i in 0..shared {
+        let same = match a.try_get(i) {
+            Option::Some(x) => match b.try_get(i) {
+                Option::Some(y) => same_seg(in x, in y),
+                Option::None => true,
+            },
+            Option::None => true,
+        };
+        if !same {
+            return false;
+        }
+    }
+    true
 }
 
 fn add_generated_modules(
@@ -5362,7 +5361,8 @@ pub fn standalone_lint_graph(in path: Slice[u8], in source: Slice[u8]) -> Option
     let mut text = ChunkSeq::new[u8]();
     text.extend(in source);
     let mut name = ChunkSeq::new[u8]();
-    if !prepare_contracts(inout text, in ChunkSeq::new[ChunkSeq[u8]]().as_slice(), inout name) {
+    let no_contracts = ChunkSeq::new[ChunkSeq[u8]]();
+    if !prepare_contracts(inout text, in no_contracts.as_slice(), inout name) {
         return Option::None;
     }
     name.clear();
@@ -5422,15 +5422,15 @@ fn finish_graph(
     share = share && !added_secrets;
     let sp_segs = prelude_segments(in mods);
     let mut sp_src = ChunkSeq::new[u8]();
-    let (needs_builtins, scope) = if traits || share {
+    let (needs_builtins, suffix) = if traits || share {
         graph_builtin_traits_wanted(in mods.as_slice())
     } else {
-        (false, core_trait_scope())
+        (false, 0)
     };
     share = share && !needs_builtins;
     let with_builtins = traits && needs_builtins;
     if with_builtins {
-        add_derived_conformances(inout files, inout mods, inout base_off, inout sp_src, scope);
+        add_derived_conformances(inout files, inout mods, inout base_off, inout sp_src, suffix);
     }
     // The checker's order (`World::collect`): the width
     // intrinsics, the float prelude, the string prelude, the atomic prelude, then the option
@@ -5451,7 +5451,7 @@ fn finish_graph(
         for m in mods {
             scalars = scalars | named_scalar_kinds(in m.text.as_slice());
         }
-        append_builtin_prelude(scope, scalars, inout sp_src);
+        append_builtin_prelude(scalars, inout sp_src);
     }
     collect_mod_files(
         inout index,
@@ -5552,7 +5552,7 @@ fn may_need_builtin_traits(in text: Slice[u8]) -> bool {
 const ORDINARY_SOURCE: u64 = 1;
 const TRAITS_SCANNED: u64 = 2;
 const BUILTIN_NAMED: u64 = 4;
-const BUILTIN_DECLARED: u64 = 8;
+const SCOPE_ORDERING: u64 = 8;
 const POSSIBLE_DERIVATION: u64 = 16;
 const SCOPE_EQ: u64 = 32;
 const SCOPE_ORD: u64 = 64;
@@ -5564,12 +5564,12 @@ fn trait_flags(in text: Slice[u8]) -> u64 {
     let mut bits = TRAITS_SCANNED;
     if may_need_builtin_traits(in text) {
         let mut scope = core_trait_scope();
-        let (named, declared, derives) = builtin_trait_use(in text, inout scope);
+        let (named, derives) = builtin_trait_use(in text, inout scope);
         if named {
             bits = bits | BUILTIN_NAMED;
         }
-        if declared {
-            bits = bits | BUILTIN_DECLARED;
+        if scope.ordering {
+            bits = bits | SCOPE_ORDERING;
         }
         if scope.eq {
             bits = bits | SCOPE_EQ;
@@ -5608,11 +5608,23 @@ fn preflight_module(in mods: Slice[ModEntry], index: u64) {
     }
 }
 
-fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> (bool, CoreTraitScope) {
+// The names that mean something else in a module with these flags.
+fn flag_scope(flags: u64, suffix: u64) -> CoreTraitScope {
+    CoreTraitScope {
+        eq: (flags & SCOPE_EQ) != 0,
+        ord: (flags & SCOPE_ORD) != 0,
+        hash: (flags & SCOPE_HASH) != 0,
+        ordering: (flags & SCOPE_ORDERING) != 0,
+        suffix,
+    }
+}
+
+// Whether any module names a builtin, and the private suffix its derived
+// conformances take.
+fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> (bool, u64) {
     let mut any_named = false;
-    let mut any_declared = false;
     let mut any_derives = false;
-    let mut scope = core_trait_scope();
+    let mut shadowing = false;
     for mi in 0..mods.len() {
         if let Option::Some(m) = mods.try_get(mi) {
             let mut flags = m.preflight.load(MemoryOrder::Relaxed);
@@ -5623,20 +5635,18 @@ fn graph_builtin_traits_wanted(in mods: Slice[ModEntry]) -> (bool, CoreTraitScop
                 stage2_heap_reset(mark);
             }
             any_named = any_named || (flags & BUILTIN_NAMED) != 0;
-            any_declared = any_declared || (flags & BUILTIN_DECLARED) != 0;
             any_derives = any_derives || (flags & HAS_DERIVE) != 0;
-            scope.eq = scope.eq || (flags & SCOPE_EQ) != 0;
-            scope.ord = scope.ord || (flags & SCOPE_ORD) != 0;
-            scope.hash = scope.hash || (flags & SCOPE_HASH) != 0;
+            shadowing = shadowing
+                || (flags & (SCOPE_EQ | SCOPE_ORD | SCOPE_HASH | SCOPE_ORDERING)) != 0;
         }
     }
-    if any_derives && (scope.eq || scope.ord || scope.hash) {
+    let mut suffix: u64 = 0;
+    if any_derives && shadowing {
         for m in mods {
-            scope.suffix = core_trait_suffix(in m.text.as_slice(), scope.suffix);
+            suffix = core_trait_suffix(in m.text.as_slice(), suffix);
         }
-        return (true, scope);
     }
-    (any_named && !any_declared, scope)
+    (any_named, suffix)
 }
 
 // Appends the derived conformances to each module, then moves the file
@@ -5646,7 +5656,7 @@ fn add_derived_conformances(
     inout mods: ChunkSeq[ModEntry],
     inout base_off: u64,
     inout extra: ChunkSeq[u8],
-    scope: CoreTraitScope,
+    suffix: u64,
 ) {
     let mut lens = ChunkSeq::new[u64]();
     lens.resize(files.len(), 0);
@@ -5654,12 +5664,13 @@ fn add_derived_conformances(
         match mods.try_get_mut(mi) {
             Option::Some(m) => {
                 extra.clear();
-                if (m.preflight.load(MemoryOrder::Relaxed) & POSSIBLE_DERIVATION) != 0 {
+                let flags = m.preflight.load(MemoryOrder::Relaxed);
+                if (flags & POSSIBLE_DERIVATION) != 0 {
                     append_derived(in m.text.as_slice(), inout extra);
                 }
                 if extra.len() > 0 {
                     m.text.push(10);
-                    bind_core_traits(in extra.as_slice(), scope, inout m.text);
+                    bind_core_traits(in extra.as_slice(), flag_scope(flags, suffix), inout m.text);
                     extra.clear();
                 }
                 let _ = lens.try_set(m.file, m.text.len());

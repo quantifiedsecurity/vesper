@@ -18,13 +18,16 @@
 // than `Ok`) goes back to the session's own pass.
 
 use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-data::names::Names;
+use @vesper/check-data::util::{add, inc, n32, w};
 use @vesper/ir-opt-policy::screen::screen_program;
 use @vesper/ir-opt::forward::forward_program_kept;
 use @vesper/ir-opt::view::type_classes;
 use @vesper/library-ir::tokens::thread_tokens;
-use @vesper/place-ir::{json_program, read_json_extras};
+use @vesper/place-ir::{FnRow, json_program, read_json_extras};
 use @vesper/place-ir-lower::ast::{expand_source_matches, read_ast};
 use @vesper/place-ir-lower::lower::{L, l_new, lower_all};
+use @vesper/place-ir::codes::Op;
 
 // What `emit_ir_json` did.
 pub enum IrStatus: _ {
@@ -47,6 +50,22 @@ const OPT_OK: u8 = 0;
 // (in serde_json's pretty format), optimized when
 // `optimize`: the status, and the JSON when it is `IrStatus::Ok`.
 pub fn emit_ir_json(in input: Slice[u8], optimize: bool) -> (u64, ChunkSeq[u8]) {
+    emit_ir_json_of_source(in input, optimize, WHOLE_PROGRAM)
+}
+
+// The `source_len` of a program whose every function is printed.
+pub const WHOLE_PROGRAM: u64 = 18446744073709551615;
+
+// `emit_ir_json` of the Pact front end's module, whose text continues past the
+// `source_len` bytes of source with generated declarations: of the built-in
+// trait prelude's functions, only those the others reach are printed. A module
+// with ISA kernels is `IrStatus::Skipped`, since that front end does not
+// specialize them.
+pub fn emit_ir_json_of_source(
+    in input: Slice[u8],
+    optimize: bool,
+    source_len: u64,
+) -> (u64, ChunkSeq[u8]) {
     let mut r = Reader { pos: 0 };
     let ctx = read_ctx(inout r, in input);
     let mut ast = read_ast(inout r, in input, in ctx);
@@ -67,6 +86,12 @@ pub fn emit_ir_json(in input: Slice[u8], optimize: bool) -> (u64, ChunkSeq[u8]) 
         if status != IrStatus::Ok {
             return (status, r#out);
         }
+    }
+    if source_len != WHOLE_PROGRAM {
+        if has_isa_kernel(in l) {
+            return (IrStatus::Skipped, r#out);
+        }
+        drop_unused_prelude(inout l, source_len);
     }
     json_program(in l.program, in l.ctx.types, in l.ctx.names, in extras, inout r#out);
     (IrStatus::Ok, r#out)
@@ -105,4 +130,154 @@ pub fn optimize_for_evaluation(inout l.{program, ctx.names, ctx.types}: L) -> u6
     }
     thread_tokens(inout l.program, in l.ctx.names);
     IrStatus::Ok
+}
+
+// How the lowered name of an ISA kernel's specialization joins the kernel and
+// the profile.
+const ISA_SEPARATOR: Str = "$isa$";
+// The names of the built-in trait prelude's functions: a helper's prefix, and
+// for a conformance's method its trait's prefix, a built-in type, then `$`.
+const PRELUDE_HELPER_PREFIX: Str = "vesper_builtin_";
+const METHOD_SEPARATOR: u8 = 36;
+
+fn name_bytes(in names: Names, sym: u32) -> ChunkSeq[u8] {
+    let mut text = ChunkSeq::new[u8]();
+    names.write(sym, inout text);
+    text
+}
+
+fn matches_at(in text: Slice[u8], at: u64, in part: Str) -> bool {
+    let p = part.as_bytes();
+    if at +% p.len() > text.len() {
+        return false;
+    }
+    for i in 0..p.len() {
+        if text.try_get(at +% i) != p.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn builtin_type(in name: Slice[u8]) -> bool {
+    for scalar in [
+        "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize",
+        "bool", "Unit",
+    ] {
+        if name.len() == scalar.len() && matches_at(in name, 0, in scalar) {
+            return true;
+        }
+    }
+    false
+}
+
+fn prelude_name(in name: Slice[u8]) -> bool {
+    if matches_at(in name, 0, in PRELUDE_HELPER_PREFIX) {
+        return true;
+    }
+    for prefix in ["impl$Eq.", "impl$Ord.", "impl$Hash."] {
+        if !matches_at(in name, 0, in prefix) {
+            continue;
+        }
+        let mut end = prefix.len();
+        while end < name.len() && name.try_get(end) != Option::Some(METHOD_SEPARATOR) {
+            end = inc(end);
+        }
+        return builtin_type(in name[prefix.len()..end]);
+    }
+    false
+}
+
+fn has_isa_kernel(in l: L) -> bool {
+    for i in 0..l.program.fn_count() {
+        let name = name_bytes(in l.ctx.names, l.program.function(i).name);
+        for at in 0..name.len() {
+            if matches_at(in name.as_slice(), at, in ISA_SEPARATOR) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Drops the built-in trait prelude's functions that no other function of `l`'s
+// program reaches by direct calls or bare function reads. A function whose
+// body starts in the first `source_len` bytes of the module's text is the
+// source's, whatever its name.
+fn drop_unused_prelude(inout l.{ast, ctx.names, program}: L, source_len: u64) {
+    let count = l.program.fn_count();
+    // One more than the row of the function of each name.
+    let mut rows = ChunkSeq::new[u64]();
+    rows.resize(l.ctx.names.len(), 0);
+    for i in 0..count {
+        let _ = rows.try_set(w(l.program.function(i).name), inc(i));
+    }
+    let mut keep = ChunkSeq::new[bool]();
+    keep.resize(count, false);
+    // The rows kept, in the order their own calls are followed.
+    let mut todo = ChunkSeq::new[u64]();
+    todo.resize(count, 0);
+    let mut queued: u64 = 0;
+    for i in 0..count {
+        let name = name_bytes(in l.ctx.names, l.program.function(i).name);
+        if !prelude_name(in name.as_slice()) {
+            keep_function(
+                in rows.as_slice(),
+                l.program.function(i).name,
+                inout keep,
+                inout todo,
+                inout queued,
+            );
+        }
+    }
+    for i in 0..l.ast.fns.len() {
+        let f = l.ast.function(i);
+        if f.has_body && l.ast.ex(f.body).s0 < source_len {
+            keep_function(in rows.as_slice(), f.name, inout keep, inout todo, inout queued);
+        }
+    }
+    let mut next: u64 = 0;
+    while next < queued {
+        let f = l.program.function(todo.try_get(next).unwrap_or(0));
+        next = inc(next);
+        for bi in f.b0..add(f.b0, f.bc) {
+            let b = l.program.block(bi);
+            for ii in b.i0..add(b.i0, b.ic) {
+                let inst = l.program.inst(ii);
+                let bare_read = inst.op == Op::Read && l.program.op(inc(inst.a)) == 0;
+                if inst.op == Op::Call || bare_read {
+                    let called = n32(l.program.op(inst.a));
+                    keep_function(in rows.as_slice(), called, inout keep, inout todo, inout queued);
+                }
+            }
+        }
+    }
+    let mut kept = ChunkSeq::with_capacity[FnRow](count);
+    for i in 0..count {
+        if keep.try_get(i).unwrap_or(false) {
+            kept.push(l.program.function(i));
+        }
+    }
+    l.program.fns = kept;
+}
+
+// Marks the function named `name`, if the program has one, and queues it for
+// its own calls the first time.
+fn keep_function(
+    in rows: Slice[u64],
+    name: u32,
+    inout keep: ChunkSeq[bool],
+    inout todo: ChunkSeq[u64],
+    inout queued: u64,
+) {
+    let slot = rows.try_get(w(name)).unwrap_or(0);
+    if slot == 0 {
+        return;
+    }
+    let row = slot -% 1;
+    if !keep.try_get(row).unwrap_or(true) {
+        let _ = keep.try_set(row, true);
+        let _ = todo.try_set(queued, row);
+        queued = inc(queued);
+    }
 }

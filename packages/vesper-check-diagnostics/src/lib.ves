@@ -50,6 +50,7 @@ use @vesper/ast::{
     EX_LITERAL,
     EX_NAME,
     EX_UNARY,
+    EffectsNode,
     ExprNode,
     FnNode,
     ItemNode,
@@ -60,6 +61,7 @@ use @vesper/ast::{
     StmtNode,
     TYPE_INFER,
     TYPE_NAMED,
+    TYPE_ROW,
     TraitNode,
     UseNode,
     ast_clone_in_heap,
@@ -165,6 +167,7 @@ use @vesper/check-core-typing::floats::is_float_intrinsic;
 use @vesper/check-core-typing::methods::{
     NO_RECEIVER_PASS,
     builtin_receiver_pass,
+    element_loop_call,
     inherent_index,
     is_method,
     is_seq_or_slice,
@@ -207,6 +210,7 @@ use @vesper/check-data::util::{
     w,
 };
 use @vesper/check-data::world::{
+    FIELD_COLD,
     SpanRow,
     find_span,
     packed_option_witness,
@@ -343,6 +347,7 @@ use self::linear::{
     FINDING_LOAN,
     FINDING_LOOP_MOVE,
     FINDING_LOOP_PLACE,
+    FINDING_ELEMENT_LOOP,
     FINDING_MATCH_BORROW,
     FINDING_MOVED,
     FINDING_GUARD,
@@ -352,6 +357,7 @@ use self::linear::{
     FINDING_LENT_WRITE,
     FINDING_NESTED_LOAN,
     FINDING_OVERLAP,
+    FINDING_PROJECTED_OVERLAP,
     FINDING_SHADOW,
     FINDING_SHARED_WRITE,
     FINDING_UNCONSUMED,
@@ -444,13 +450,15 @@ use self::profiles::{
     vector_method_module,
 };
 use self::projections::projections_of;
-use self::scopes::{SHAPE_ARGS, stray_numeric_type, unscoped_generic};
+use self::scopes::{SHAPE_ARGS, column_type_args, stray_numeric_type, unscoped_generic};
 use self::struct_update::{WHY_NONE, struct_update_module, why_text};
 use self::telemetry::telemetry_rows;
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
 use self::trait_scope::{model_scopes_at, push_env_arg, trait_scope};
 use self::unknown_types::{
+    RowAsType,
     profile_spelling,
+    row_as_type_argument,
     slice_placement_sound,
     static_results_sound,
     unknown_names,
@@ -593,6 +601,8 @@ const SLICE_OVERLAP_HELP: Str = "Split a sequence at a shared bound, as in s[0..
 const LOAN_ACTIVE_HELP: Str = "An exclusive argument loan cannot overlap another access while the call's arguments are evaluated.";
 const LOOP_PLACE_MIDDLE: Str = "' conflicts with the 'for' loop that iterates '";
 const LOOP_PLACE_ORIGIN: Str = "this loop reads the elements of the place";
+const ELEMENT_LOOP_ORIGIN: Str = "this loop lends the elements of the place";
+const ELEMENT_LOOP_HELP: Str = "A 'for x in inout' loop holds the sequence until it ends; its body may not read, write, lend or move it. Iterate the indices instead.";
 const MATCH_BORROW_MIDDLE: Str = "' conflicts with the borrow of '";
 const MATCH_BORROW_END: Str = "' by an enclosing match";
 const MATCH_BORROW_ORIGIN: Str = "this match lends the place to its arms";
@@ -720,6 +730,7 @@ const CODE_LINEAR_SUSPENSION: Str = "E0321";
 const CODE_UNKNOWN_TYPE: Str = "E0101";
 const SLASH_BYTE: u8 = 47;
 const OPEN_BRACKET_BYTE: u8 = 91;
+const COMMA_SEPARATOR: u8 = 44;
 const CLOSE_BRACKET_BYTE: u8 = 93;
 const CODE_VECTOR_SHAPE: Str = "E1401";
 const CODE_ISA_ENTRY: Str = "E1404";
@@ -908,6 +919,60 @@ fn add_text(inout d.{text}: Diags, in bytes: Slice[u8]) -> (u64, u64) {
     let a = d.text.len();
     d.text.extend(in bytes);
     (a, d.text.len())
+}
+
+// E0101 for `found`, at the first place its declaration or handler writes
+// the name after a `[` or `,`.
+fn report_row_as_type(
+    inout d.{text, rels, rows}: Diags,
+    in source: Str,
+    in a: Ast,
+    found: RowAsType,
+) {
+    let unknown = name_text(in a, found.name);
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in "unknown type '".as_bytes());
+    message.extend(in unknown.as_bytes());
+    message.extend(in "'".as_bytes());
+    let (start, end) = type_argument_span(in source.as_bytes(), in unknown.as_bytes(), found);
+    let row = new_diag(
+        inout d,
+        in CODE_UNKNOWN_TYPE.as_bytes(),
+        in message.as_slice(),
+        start,
+        end,
+    );
+    d.rows.push(row);
+}
+
+// The span of the first whole word `word` of `found`'s range that follows a
+// `[` or `,`, else the start of the range.
+fn type_argument_span(in b: Slice[u8], in word: Slice[u8], found: RowAsType) -> (u64, u64) {
+    let mut opens = false;
+    let mut i = found.start;
+    while i < found.end && i < b.len() {
+        let c = b.try_get(i).unwrap_or(0);
+        if opens && word_at(in b, in word, i) {
+            return (i, i +% word.len());
+        }
+        if c == OPEN_BRACKET_BYTE || c == COMMA_SEPARATOR {
+            opens = true;
+        } else if c != SPACE && c != NEWLINE {
+            opens = false;
+        }
+        i = i +% 1;
+    }
+    (found.start, found.start)
+}
+
+// Whether `word` stands at `at` in `b` and no identifier byte follows it.
+fn word_at(in b: Slice[u8], in word: Slice[u8], at: u64) -> bool {
+    for i in 0..word.len() {
+        if b.try_get(at +% i) != word.try_get(i) {
+            return false;
+        }
+    }
+    !ident_byte(b.try_get(at +% word.len()).unwrap_or(0))
 }
 
 // A diagnostic with no related labels and no help yet.
@@ -2368,6 +2433,39 @@ fn generic_names(in ck: Ck) -> ChunkSeq[u32] {
     r#out
 }
 
+// The names, in the checker's symbols, that the column arguments of tiled
+// sequence operations spell.
+fn column_names(in a: Ast, inout ck.{ctx.names}: Ck) -> ChunkSeq[u32] {
+    let nodes = column_type_args(in a);
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..nodes.len() {
+        let t = type_at(in a, nodes.try_get(i).unwrap_or(0));
+        // `@mass` is a named type; a bare `mass` is a row of that variable.
+        let written = if t.kind == TYPE_NAMED {
+            t.a
+        } else if t.kind == TYPE_ROW {
+            effects_tail(in a, t.a)
+        } else {
+            none()
+        };
+        if written != none() {
+            names.push(ck.ctx.names.intern(in name_text(in a, written).as_bytes()));
+        }
+    }
+    names
+}
+
+// The row variable the effect row `row` of `a` names alone, or none.
+fn effects_tail(in a: Ast, row: u32) -> u32 {
+    let e = a.effects
+        .get_or(idx_from_raw[EffectsNode](row), EffectsNode { instances: 0, tail: none() });
+    if list_len(in a, e.instances) == 0 {
+        e.tail
+    } else {
+        none()
+    }
+}
+
 // Whether a named type of the input (its first `input_types` types) may be
 // one `valid_type` rejects (E0101, which core typing does not write): an
 // unknown name, or an ADT with the wrong number of arguments. Builtin
@@ -2621,7 +2719,7 @@ fn maybe_invalid_type_with_buffers(
             }
             continue;
         }
-        if name == k.tiled_seq && node.n != 1 {
+        if name == k.tiled_seq && node.n != 1 && node.n != 2 {
             return true;
         }
         let builtin = name == k.dyn_
@@ -3152,7 +3250,17 @@ fn borrows_frozen(
                 continue;
             }
         }
-        if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
+        if ex.kind == E_CALL && element_loop_call(in ck, ex) {
+            // A `for p in inout s` loop lends `s` `inout` (E0313).
+            let lent = ck.ex(ex.x).x;
+            if possibly_frozen(in ck, in binders, lent) {
+                let place = ck.ex(lent);
+                match frozen_finding(in ck, in binders, lent, place.start, place.end) {
+                    Option::Some(finding) => found.push(finding),
+                    Option::None => return true,
+                }
+            }
+        } else if ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE {
             if possibly_frozen(in ck, in binders, ex.x) {
                 let place = ck.ex(ex.x);
                 match frozen_finding(in ck, in binders, ex.x, place.start, place.end) {
@@ -3491,10 +3599,15 @@ fn report_flow(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind)
     d.rows.push(row);
 }
 
-// The loaned place of an `inout` loan finding: the place expression in
-// `effect` (a projected loan), else the binding's name.
+// The loaned place of an `inout` loan finding: the binding's field for two
+// projected arguments, the place expression in `effect` (a projected loan),
+// else the binding's name.
 fn write_loaned(in ck: Ck, unwind: FailUnwind, inout text: ChunkSeq[u8]) {
-    if unwind.effect != NONE32 {
+    if unwind.kind == FINDING_PROJECTED_OVERLAP {
+        ck.ctx.names.write(unwind.name, inout text);
+        text.push(DOT);
+        ck.ctx.names.write(unwind.effect, inout text);
+    } else if unwind.effect != NONE32 {
         write_place(in ck, unwind.effect, inout text);
     } else {
         ck.ctx.names.write(unwind.name, inout text);
@@ -3558,7 +3671,8 @@ fn report_slice_overlap(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: Fa
 }
 
 // The row for a write, `inout` loan or move of a sequence in the body of the
-// `for` loop that iterates it (`use_start..use_end` is the iterable).
+// `for` loop that iterates it (`use_start..use_end` is the iterable), and for
+// any use of a sequence whose elements the loop lends.
 fn report_loop_place(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwind) {
     let mut row = new_diag(
         inout d,
@@ -3573,10 +3687,21 @@ fn report_loop_place(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailU
     write_place(in ck, unwind.effect, inout d.text);
     d.text.extend(in NAME_QUOTE.as_bytes());
     row.msg_b = d.text.len();
-    let (origin_a, origin_b) = add_text(inout d, in LOOP_PLACE_ORIGIN.as_bytes());
+    let elements = unwind.kind == FINDING_ELEMENT_LOOP;
+    let origin = if elements {
+        ELEMENT_LOOP_ORIGIN
+    } else {
+        LOOP_PLACE_ORIGIN
+    };
+    let help = if elements {
+        ELEMENT_LOOP_HELP
+    } else {
+        LOOP_PLACE_HELP
+    };
+    let (origin_a, origin_b) = add_text(inout d, in origin.as_bytes());
     d.rels.push(Rel { start: unwind.use_start, end: unwind.use_end, a: origin_a, b: origin_b });
     row.rel_n = 1;
-    let (help_a, help_b) = add_text(inout d, in LOOP_PLACE_HELP.as_bytes());
+    let (help_a, help_b) = add_text(inout d, in help.as_bytes());
     row.has_help = true;
     row.help_a = help_a;
     row.help_b = help_b;
@@ -3850,6 +3975,17 @@ fn arity_row(in d: Diags) -> bool {
     false
 }
 
+// Whether a typing row reports an unknown name or sequence method.
+fn unknown_callee_row(in d: Diags) -> bool {
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows.as_slice(), i);
+        if code_is(in d, row, in CODE_UNKNOWN_NAME) || code_is(in d, row, in CODE_UNKNOWN_METHOD) {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether the row's code is `want`.
 fn code_is(in d: Diags, row: Diag, in want: Str) -> bool {
     let bytes = want.as_bytes();
@@ -3873,6 +4009,8 @@ const CODE_TYPE_ARITY: Str = "E0205";
 // Pattern rows, which the reference checker writes after the initializer they bind.
 const CODE_PATTERN_IRREFUTABLE: Str = "E0210";
 const CODE_PATTERN_SHAPE: Str = "E0211";
+const CODE_UNKNOWN_NAME: Str = "E0201";
+const CODE_UNKNOWN_METHOD: Str = "E1525";
 
 // Whether a row that encloses a scope was written before the scope closed.
 fn opens_scope(in d: Diags, row: Diag) -> bool {
@@ -4167,7 +4305,7 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
         report_loan(inout d, in ck, unwind);
         return;
     }
-    if unwind.kind == FINDING_OVERLAP {
+    if unwind.kind == FINDING_OVERLAP || unwind.kind == FINDING_PROJECTED_OVERLAP {
         report_overlap(inout d, in ck, unwind);
         return;
     }
@@ -4183,7 +4321,7 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
         report_slice_overlap(inout d, in ck, unwind);
         return;
     }
-    if unwind.kind == FINDING_LOOP_PLACE {
+    if unwind.kind == FINDING_LOOP_PLACE || unwind.kind == FINDING_ELEMENT_LOOP {
         report_loop_place(inout d, in ck, unwind);
         return;
     }
@@ -6352,6 +6490,12 @@ fn typed_run(
 const ZERO_ALLOC_ATTR: Str = "zero_alloc";
 const EFFECT_KEYWORD: Str = "eff";
 const TILED_TYPE: Str = "TiledSeq";
+// A `Ck::tile_loads` record: start, end, struct and column.
+const TILE_LOAD_WORDS: u64 = 4;
+const DOT: u8 = 46;
+const COLD_LOAD_CODE: Str = "E1505";
+const COLD_LOAD_START: Str = "cannot SIMD-load cold field '";
+const COLD_LOAD_END: Str = "' via load_tile_vec; cold fields live in the side slab";
 const TILED_NEW: Str = "TiledSeq::new";
 const TILED_CAPACITY: Str = "TiledSeq::with_capacity";
 const TILED_PUSH: Str = "TiledSeq::push";
@@ -6481,6 +6625,48 @@ fn tiled_growth_call(in a: Ast, f: FnNode, call: ExprNode) -> bool {
         }
     }
     false
+}
+
+// E1505 for each tile load core typing recorded (`Ck::tile_loads`) whose
+// column the struct declares `cold`.
+fn cold_tile_loads(inout ck: Ck, inout d.{rels, rows, text}: Diags) {
+    let count = ck.tile_loads.len() / TILE_LOAD_WORDS;
+    for i in 0..count {
+        let at = i *% TILE_LOAD_WORDS;
+        let start = ck.tile_loads.try_get(at).unwrap_or(0);
+        let end = ck.tile_loads.try_get(at +% 1).unwrap_or(0);
+        let adt = wrapping_u32(ck.tile_loads.try_get(at +% 2).unwrap_or(0));
+        let column = wrapping_u32(ck.tile_loads.try_get(at +% 3).unwrap_or(0));
+        if !cold_column(in ck, adt, column) {
+            continue;
+        }
+        let mut message: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
+        message.extend(in COLD_LOAD_START.as_bytes());
+        ck.ctx.names.write(adt, inout message);
+        message.push(DOT);
+        ck.ctx.names.write(column, inout message);
+        message.extend(in COLD_LOAD_END.as_bytes());
+        let row = new_diag(
+            inout d,
+            in COLD_LOAD_CODE.as_bytes(),
+            in message.as_slice(),
+            start,
+            end,
+        );
+        d.rows.push(row);
+        return_vector[u8](inout ck.work.bytes, sink message);
+    }
+}
+
+// Whether the struct the checker names `adt` declares the field `column` cold.
+fn cold_column(in ck: Ck, adt: u32, column: u32) -> bool {
+    let index = ck.ctx.world.lookup(adt);
+    if index == NONE32 {
+        return false;
+    }
+    let variant = ck.ctx.world.variant(widen_u64(ck.ctx.world.adt(index).va));
+    let field = ck.ctx.world.find_field(variant, column);
+    field != NONE32 && ck.ctx.world.field(widen_u64(field)).temperature == FIELD_COLD
 }
 
 fn tiled_growth_forbidden(in source: Str, in a: Ast, inout d.{rels, rows, text}: Diags) -> bool {
@@ -8107,6 +8293,17 @@ fn typed_answer(
     let world = collected_of(in a);
     collect_rows(in world.c.diags.as_slice(), inout d);
     let collect_end = d.rows.len();
+    // The parser reads an unknown lower-case type argument as a row variable,
+    // so nothing below can name it.
+    if !second {
+        match row_as_type_argument(in a, in ck) {
+            Option::Some(found) => {
+                report_row_as_type(inout d, in source, in a, found);
+                return ChunkSeq::new[u8]();
+            },
+            Option::None => {},
+        }
+    }
     // The omitted constructor checks its declaration before moving the
     // capture into the frame. Keep the generated name's span for the move.
     if borrows.len() > 1 {
@@ -8170,6 +8367,7 @@ fn typed_answer(
     if region_capture(in source, in a, inout ck) {
         return reason_text(in REASON_REGION_ARGUMENT);
     }
+    cold_tile_loads(inout ck, inout d);
     // The reference checker's pass 2 types the instances' copies of the source's calls: the
     // markers are the first pass's.
     if !second {
@@ -8305,7 +8503,8 @@ fn typed_answer(
     // An unknown type name written only at declared sites is E0101 there
     // (`declaration_rows`); any other doubt about a type declines.
     let numeric_ok = !stray_numeric_type(in a, inout ck);
-    let mut explained = ChunkSeq::new[u32]();
+    // A tiled column is written as a type argument and names no type.
+    let mut explained = column_names(in a, inout ck);
     let mut type_rows = false;
     // An effect no declaration holds, in a function's row (the foreign
     // libraries' `Ffi[Lib]` when their `.vsys` is not loaded).
@@ -8317,6 +8516,7 @@ fn typed_answer(
         match unknown_names(in source, in a, inout ck) {
             Option::Some(names) => {
                 explained = names;
+                explained.extend(in column_names(in a, inout ck).as_slice());
                 type_rows = true;
             },
             Option::None => {},
@@ -8331,6 +8531,10 @@ fn typed_answer(
         }
     }
     if maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck)) {
+        // A reported error can leave an instance with an open argument.
+        if d.rows.len() > collect_end && !diagnostic_past_source(in d, source.len()) {
+            return ChunkSeq::new[u8]();
+        }
         return reason_text(in REASON_TYPE_BOUNDS);
     }
     // Pass 1 checked every generic name's scope in the functions the
@@ -8347,6 +8551,7 @@ fn typed_answer(
             match unknown_names(in source, in a, inout ck) {
                 Option::Some(names) => {
                     explained = names;
+                    explained.extend(in column_names(in a, inout ck).as_slice());
                     type_rows = true;
                 },
                 Option::None => {},
@@ -8364,7 +8569,8 @@ fn typed_answer(
         }
     }
     let isa_ok = type_rows && invalid_isa_entries(in a) != 0;
-    if d.unhandled || maybe_invalid_rows(inout ck, input_types, type_rows, isa_ok) {
+    let columns = column_names(in a, inout ck);
+    if d.unhandled || maybe_invalid_rows(inout ck, input_types, type_rows, isa_ok, in columns) {
         return reason_text(in REASON_EFFECTS);
     }
     let user = source_params(in ck, in a);
@@ -8500,7 +8706,12 @@ fn typed_answer(
     {
         // The ownership walk runs separately from core typing. Mixed diagnostics
         // need their original evaluation order before the driver can print them.
-        return reason_text(in REASON_UNWIND_ORDER);
+        // The value of an unknown call has no type, so the walk's findings
+        // beside that error say nothing: the typing rows answer alone.
+        if !unknown_callee_row(in d) {
+            return reason_text(in REASON_UNWIND_ORDER);
+        }
+        unwinds = ChunkSeq::new[FailUnwind]();
     }
     if !found.is_empty() || place_moved_uses || place_scope_exits {
         let no_unwinds = ChunkSeq::new[FailUnwind]();
@@ -8704,12 +8915,12 @@ fn pass1_ownership_rows(
     if d.unhandled || d.unported || !d.rows.is_empty() {
         return false;
     }
+    let explained = column_names(in a, inout ck);
     if !rewrite_reason(in ck).is_empty()
-        || maybe_invalid_rows(inout ck, input_types, false, false)
+        || maybe_invalid_rows(inout ck, input_types, false, false, in explained)
     {
         return false;
     }
-    let explained = ChunkSeq::new[u32]();
     let numeric_ok = !stray_numeric_type(in a, inout ck);
     if maybe_invalid_type(inout ck, input_types, numeric_ok, false, in explained)
         || maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck))

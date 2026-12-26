@@ -6,7 +6,7 @@ use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{ConfNode, TraitRefNode, TypeNode, none as ast_none};
 use @vesper/ast::lower::lower_source;
-use @vesper/check-collect::{CoreTraitScope, bind_core_traits, scalar_trait_items};
+use @vesper/check-collect::{CoreTraitScope, scalar_trait_items};
 use @vesper/preludes::core_traits_source as builtin_traits_source;
 
 const FNV_OFFSET: Str = "14695981039346656037";
@@ -297,7 +297,7 @@ fn names_builtin(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
 }
 
 // The builtin names that mean something else in this module: an import's, or
-// those of a type it declares (`extern type Hash`).
+// those of an item it declares (`trait Ord`, `extern type Hash`).
 fn shadowed_names(in src: Slice[u8], in t: Tokens) -> u64 {
     let mut importing = false;
     let mut names: u64 = 0;
@@ -310,7 +310,10 @@ fn shadowed_names(in src: Slice[u8], in t: Tokens) -> u64 {
         if !is_builtin_name(in src, in t, i) || is_path_sep(in src, in t, i +% 1) {
             continue;
         }
-        if importing || (i > 0 && tok_is(in src, in t, i -% 1, "type")) {
+        if importing
+            || (i > 0
+                && (tok_is(in src, in t, i -% 1, "type") || is_declaring(in src, in t, i -% 1)))
+        {
             names = names | builtin_bit(in src, in t, i);
         }
     }
@@ -323,14 +326,15 @@ fn derive_at(in src: Slice[u8], in t: Tokens, i: u64) -> bool {
         && tok_byte(in src, in t, i +% 2) == B_L_PAREN
 }
 
-// A derive attribute resolves against core even in a module declaring
-// a trait of the same name. Ordinary references retain lexical resolution.
+// Whether the module names a builtin, and whether it derives one. `scope`
+// gets the names that mean something else in this module, which derived
+// conformances spell privately: a derive attribute resolves against core even
+// there, and ordinary references keep lexical resolution.
 pub fn builtin_trait_use(
     in src: Slice[u8],
-    inout scope.{eq, ord, hash}: CoreTraitScope,
-) -> (bool, bool, bool) {
+    inout scope.{eq, ord, hash, ordering}: CoreTraitScope,
+) -> (bool, bool) {
     let mut named = false;
-    let mut declared = false;
     let mut derives = false;
     let t = tokens(in src);
     let shadowed = shadowed_names(in src, in t);
@@ -342,28 +346,24 @@ pub fn builtin_trait_use(
         if !is_builtin_name(in src, in t, i) {
             continue;
         }
-        if i > 0 && is_declaring(in src, in t, i -% 1) {
-            declared = true;
-            if tok_is(in src, in t, i -% 1, "trait") {
-                let tr = trait_of(in src, in t, i);
-                scope.eq = scope.eq || tr == TRAIT_EQ;
-                scope.ord = scope.ord || tr == TRAIT_ORD;
-                scope.hash = scope.hash || tr == TRAIT_HASH;
-            }
-        }
         if names_builtin(in src, in t, i) && (shadowed & builtin_bit(in src, in t, i)) == 0 {
             named = true;
         }
     }
-    (named, declared, derives)
+    scope.eq = scope.eq || (shadowed & NAMED_EQ) != 0;
+    scope.ord = scope.ord || (shadowed & NAMED_ORD) != 0;
+    scope.hash = scope.hash || (shadowed & NAMED_HASH) != 0;
+    scope.ordering = scope.ordering || (shadowed & NAMED_ORDERING) != 0;
+    (named, derives)
 }
 
 // The fixed prelude, then the conformances of the integer kinds in
-// `scalars` (`named_scalar_kinds`).
-pub fn append_builtin_prelude(scope: CoreTraitScope, scalars: u64, inout r#out: ChunkSeq[u8]) {
-    bind_core_traits(in builtin_traits_source().as_bytes(), scope, inout r#out);
+// `scalars` (`named_scalar_kinds`). The prelude keeps the public names: a
+// program's own declaration of one is renamed by name resolution.
+pub fn append_builtin_prelude(scalars: u64, inout r#out: ChunkSeq[u8]) {
+    r#out.extend(in builtin_traits_source().as_bytes());
     let extra = scalar_trait_items(scalars);
-    bind_core_traits(in extra.as_bytes(), scope, inout r#out);
+    r#out.extend(in extra.as_bytes());
 }
 
 fn put_trait(inout r#out: ChunkSeq[u8], t: u64) {
@@ -485,13 +485,13 @@ fn conformance(
         }
     } else if t == TRAIT_ORD {
         if n == 0 {
-            put(inout body, "Equal");
+            put(inout body, "Ordering::Equal");
         } else {
             let last = n -% 1;
             for i in 0..last {
                 put(inout body, "match ");
                 put_pair_call(inout body, "Ord::cmp", in lhs, in rhs, i);
-                put(inout body, " { Equal => ");
+                put(inout body, " { Ordering::Equal => ");
             }
             put_pair_call(inout body, "Ord::cmp", in lhs, in rhs, last);
             for _i in 0..last {
@@ -879,25 +879,39 @@ fn emit_struct_derivation(
 }
 
 test {
-    fn scanned(in source: Str) -> (bool, bool, bool) {
-        let mut scope = CoreTraitScope { eq: false, ord: false, hash: false, suffix: 0 };
+    use @vesper/check-collect::core_trait_scope;
+
+    fn scanned(in source: Str) -> (bool, bool) {
+        let mut scope = core_trait_scope();
         builtin_trait_use(in source.as_bytes(), inout scope)
     }
 
     fn test_a_bound_names_the_builtin() -> bool {
-        scanned(in "fn f[K: Hash](in k: K) {}") == (true, false, false)
+        scanned(in "fn f[K: Hash](in k: K) {}") == (true, false)
     }
 
     fn test_an_imported_type_is_not_the_builtin() -> bool {
-        scanned(in "use self::sys::{Block, Hash};\nfn f(in h: Hash) {}") == (false, false, false)
+        scanned(in "use self::sys::{Block, Hash};\nfn f(in h: Hash) {}") == (false, false)
     }
 
     fn test_an_import_hides_only_its_own_name() -> bool {
-        scanned(in "use self::sys::Hash;\nfn f[K: Ord](in k: K, in h: Hash) {}")
-            == (true, false, false)
+        scanned(in "use self::sys::Hash;\nfn f[K: Ord](in k: K, in h: Hash) {}") == (true, false)
     }
 
     fn test_a_declared_foreign_type_is_not_the_builtin() -> bool {
-        scanned(in "fn close(sink h: Hash) {}\nlinear extern type Hash;") == (false, false, false)
+        scanned(in "fn close(sink h: Hash) {}\nlinear extern type Hash;") == (false, false)
+    }
+
+    fn test_a_declared_name_is_not_the_builtin() -> bool {
+        scanned(in "enum Ordering { Up }\nfn f() -> Ordering { Ordering::Up }") == (false, false)
+    }
+
+    fn test_a_derive_beside_a_declared_trait_takes_the_private_name() -> bool {
+        let mut scope = core_trait_scope();
+        let used = builtin_trait_use(
+            in "trait Eq {}\n@derive(Eq)\nstruct P { n: u64 }".as_bytes(),
+            inout scope,
+        );
+        used == (true, true) && scope.eq && !scope.ord && !scope.ordering
     }
 }

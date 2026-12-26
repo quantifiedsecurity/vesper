@@ -26,7 +26,6 @@ use @vesper/warp-crypto::{Opened, WcErr};
 use self::congestion::new_reno;
 use self::ids::{
     Ids,
-    NO_ID,
     PREFERRED_SEQ,
     RouteError,
     control,
@@ -80,7 +79,7 @@ pub struct Route {
     probing: bool,
     candidate: u64,
     candidate_id: u64,
-    candidate_seq: u64,
+    candidate_seq: Option[u64],
     port_only: bool,
     received: u64,
     sent: u64,
@@ -171,7 +170,7 @@ pub fn initial_route(in tls: QuicTls, in local_params: Slice[u8], current: u64) 
         probing: false,
         candidate: current,
         candidate_id: 0,
-        candidate_seq: 0,
+        candidate_seq: Option::None,
         port_only: false,
         received: 0,
         sent: 0,
@@ -229,13 +228,16 @@ pub fn route_preferred_path(
         Fail::raise(RouteError::MigrationUnavailable);
     }
     if !route.server {
-        let mut slot = NO_ID;
+        let mut found: Option[u64] = Option::None;
         for i in 0..route.peer.entries.len() {
-            if id(in route.peer, i).seq == PREFERRED_SEQ {
-                slot = i;
+            if id(in route.peer, i).seq == Option::Some(PREFERRED_SEQ) {
+                found = Option::Some(i);
             }
         }
-        if slot == NO_ID || slot == route.peer.active {
+        let Option::Some(slot) = found else {
+            return Fail::raise(RouteError::MigrationUnavailable);
+        };
+        if slot == route.peer.active {
             Fail::raise(RouteError::MigrationUnavailable);
         }
         begin(inout route, target, slot, port_only, now_ns, pto(in path));
@@ -361,12 +363,15 @@ pub fn route_migrate(
         false,
         true,
         route.disabled,
-        slot != NO_ID,
+        slot != Option::None,
     );
     if check != ALLOWED || route.probing || target == route.current {
         Fail::raise(RouteError::MigrationUnavailable);
     }
-    begin(inout route, target, slot, false, now_ns, pto(in path));
+    let Option::Some(chosen) = slot else {
+        return Fail::raise(RouteError::MigrationUnavailable);
+    };
+    begin(inout route, target, chosen, false, now_ns, pto(in path));
 }
 
 fn abandon(inout route.{events, peer, probing, candidate_id, challenges}: Route)
@@ -611,12 +616,7 @@ pub fn route_feedback(
         if route.probing {
             abandon(inout route);
         }
-        let slot = spare(in route.peer);
-        let use_slot = if slot == NO_ID {
-            route.peer.active
-        } else {
-            slot
-        };
+        let use_slot = spare(in route.peer).unwrap_or(route.peer.active);
         begin(inout route, from, use_slot, port_only, now_ns, pto(in path));
         if !preferred {
             notify(inout route.events, ConnectionEvent::PeerMigrated);

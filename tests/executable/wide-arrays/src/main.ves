@@ -1,0 +1,297 @@
+//! Arrays of `u128` and `i128`: elements read and written at constant, proven
+//! and run-time indices, through `inout` parameters, struct fields and nested
+//! arrays, and the errors an index or a compound write raises. The exit status
+//! is the number of the first case that fails, or 0.
+
+const READ_CASE: i32 = 1;
+const PARAM_CASE: i32 = 2;
+const WRITE_CASE: i32 = 3;
+const INDEX_ERROR_CASE: i32 = 4;
+const FIELD_CASE: i32 = 5;
+const NESTED_CASE: i32 = 6;
+const LOOP_CASE: i32 = 7;
+const COMPOUND_CASE: i32 = 8;
+const COMPOUND_ERROR_CASE: i32 = 9;
+
+// Bits set in both words, the top one included.
+const BIG: u128 = 340282366920938463463374607431768211455;
+const LOW: i128 = -170141183460469231731687303715884105728;
+const NEGATIVE: i128 = -18446744073709551621;
+
+struct Held {
+    tag: u8,
+    values: [u128; 2],
+}
+
+fn read(a: [u128; 3], i: u64) -> u128 eff [Fail[RuntimeError]] {
+    a[i]
+}
+
+fn read_signed(a: [i128; 3], i: u64) -> i128 eff [Fail[RuntimeError]] {
+    a[i]
+}
+
+// An index the checker proves in bounds.
+fn read_proven(a: [u128; 4], i: u64) -> u128 {
+    a[i & 3]
+}
+
+fn reads() -> bool {
+    let a: [u128; 3] = [1, BIG, 3];
+    let b: [i128; 3] = [LOW, NEGATIVE, 7];
+    let filled: [u128; 4] = [BIG; 4];
+    handle Fail[RuntimeError] in {
+        a[1] == BIG
+            && b[0] == LOW
+            && read(a, 2) == 3
+            && read_signed(b, 1) == NEGATIVE
+            && read_proven([5, 6, 7, BIG], 7) == BIG
+            && filled[3] == BIG
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn last(inout a: [u128; 3]) -> u128 {
+    a[2]
+}
+
+fn bump(inout x: u128) {
+    x = wrapping_add(x, 1);
+}
+
+fn pair(x: u128) -> [u128; 2] {
+    [x, wrapping_add(x, 1)]
+}
+
+fn params() -> bool {
+    let mut a: [u128; 3] = [1, BIG, 3];
+    bump(inout a[1]);
+    bump(inout a[2]);
+    let made = pair(BIG);
+    last(inout a) == 4 && a[1] == 0 && made[0] == BIG && made[1] == 0
+}
+
+fn put(inout a: [u128; 3], i: u64, v: u128) eff [Fail[RuntimeError]] {
+    a[i] = v;
+}
+
+fn put_proven(inout a: [i128; 4], i: u64, v: i128) {
+    a[i & 3] = v;
+}
+
+fn writes() -> bool {
+    let mut a: [u128; 3] = [1, 2, 3];
+    let mut b: [i128; 4] = [1, 2, 3, 4];
+    handle Fail[RuntimeError] in {
+        put(inout a, 2, BIG);
+        a[0] = 9;
+        let before = a;
+        a[0] = 10;
+        put_proven(inout b, 6, LOW);
+        a[0] == 10
+            && a[1] == 2
+            && a[2] == BIG
+            && before[0] == 9
+            && b[1] == 2
+            && b[2] == LOW
+            && b[3] == 4
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn out_of_bounds(e: RuntimeError) -> bool {
+    match e {
+        RuntimeError::IndexOutOfBounds => true,
+        _ => false,
+    }
+}
+
+fn read_raises(i: u64) -> bool {
+    let a: [u128; 3] = [1, BIG, 3];
+    handle Fail[RuntimeError] in {
+        let _ = read(a, i);
+        false
+    } with {
+        return value => value,
+        raise(e, resume) => out_of_bounds(e),
+    }
+}
+
+fn write_raises(i: u64) -> bool {
+    let mut a: [u128; 3] = [1, BIG, 3];
+    let raised = handle Fail[RuntimeError] in {
+        put(inout a, i, 0);
+        false
+    } with {
+        return value => value,
+        raise(e, resume) => out_of_bounds(e),
+    };
+    raised && a[0] == 1 && a[1] == BIG && a[2] == 3
+}
+
+fn index_errors() -> bool {
+    read_raises(3) && read_raises(18446744073709551615) && write_raises(3)
+}
+
+fn store_field(inout h: Held, v: u128) {
+    h.values[0] = v;
+    h.values[1] |= 1;
+}
+
+fn fields() -> bool {
+    let mut h = Held { tag: 3, values: [2u128, 4u128] };
+    store_field(inout h, BIG);
+    h.tag == 3 && h.values[0] == BIG && h.values[1] == 5
+}
+
+fn nested() -> bool {
+    let a: [[u128; 2]; 2] = [[1u128, 2u128], [3u128, BIG]];
+    a[0][1] == 2 && a[1][1] == BIG
+}
+
+fn total(a: [i128; 6]) -> i128 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let mut sum: i128 = 0;
+    for i in 0..6 {
+        sum += a[i];
+    }
+    sum
+}
+
+fn loops() -> bool {
+    let a: [u128; 3] = [BIG, 2, 3];
+    let mut sum: u128 = 0;
+    for x in a {
+        sum = wrapping_add(sum, x);
+    }
+    handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            sum == 4 && total([1, -2, 3, -4, 5, NEGATIVE]) == -18446744073709551618
+        } with {
+            return value => value,
+            raise(e, resume) => false,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+fn add(inout a: [u128; 3], i: u64, v: u128) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    a[i] += v;
+}
+
+fn divide(inout a: [i128; 2], i: u64, v: i128) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    a[i] /= v;
+}
+
+fn shift(inout a: [u128; 3], i: u64, n: u128) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    a[i] <<= n;
+}
+
+fn compounds() -> bool {
+    let mut a: [u128; 3] = [1, 8, BIG];
+    let mut b: [i128; 2] = [NEGATIVE, 100];
+    handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            add(inout a, 0, 18446744073709551615);
+            shift(inout a, 1, 100);
+            a[2] >>= 64u32;
+            a[2] &= 255;
+            a[2] ^= 1;
+            divide(inout b, 0, -1);
+            b[1] *= -3;
+            b[1] %= 7;
+            a[0] == 18446744073709551616
+                && a[1] == 10141204801825835211973625643008
+                && a[2] == 254
+                && b[0] == 18446744073709551621
+                && b[1] == -6
+        } with {
+            return value => value,
+            raise(e, resume) => false,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => false,
+    }
+}
+
+// What a handled compound write did: 1 overflow, 2 division by zero, 3 index
+// out of bounds.
+fn code_of(e: RuntimeError) -> u64 {
+    match e {
+        RuntimeError::DivisionByZero => 2,
+        RuntimeError::IndexOutOfBounds => 3,
+        _ => 4,
+    }
+}
+
+fn divide_code(i: u64, v: i128) -> u64 {
+    let mut a: [i128; 2] = [LOW, 5];
+    let code = handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            divide(inout a, i, v);
+            0
+        } with {
+            return value => value,
+            raise(e, resume) => code_of(e),
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => 1,
+    };
+    if code != 0 && (a[0] != LOW || a[1] != 5) {
+        4
+    } else {
+        code
+    }
+}
+
+fn add_overflows() -> bool {
+    let mut a: [u128; 3] = [BIG, 0, 0];
+    let raised = handle Fail[ArithOverflow] in {
+        handle Fail[RuntimeError] in {
+            add(inout a, 0, 1);
+            false
+        } with {
+            return value => value,
+            raise(e, resume) => false,
+        }
+    } with {
+        return value => value,
+        raise(e, resume) => true,
+    };
+    raised && a[0] == BIG
+}
+
+fn compound_errors() -> bool {
+    divide_code(0, -1) == 1 && divide_code(1, 0) == 2 && divide_code(2, 0) == 3 && add_overflows()
+}
+
+fn main() -> i32 {
+    if !reads() {
+        READ_CASE
+    } else if !params() {
+        PARAM_CASE
+    } else if !writes() {
+        WRITE_CASE
+    } else if !index_errors() {
+        INDEX_ERROR_CASE
+    } else if !fields() {
+        FIELD_CASE
+    } else if !nested() {
+        NESTED_CASE
+    } else if !loops() {
+        LOOP_CASE
+    } else if !compounds() {
+        COMPOUND_CASE
+    } else if !compound_errors() {
+        COMPOUND_ERROR_CASE
+    } else {
+        0
+    }
+}

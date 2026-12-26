@@ -1,0 +1,373 @@
+// Recursive functions under handlers whose clauses resume last or never
+// resume. The exit status is the number of the first check that does not hold,
+// or 0.
+
+effect Tick {
+    fn tick(v: u64) -> u64;
+}
+
+effect Note {
+    fn note(v: u64) -> ();
+    fn weigh() -> u64;
+}
+
+effect Stop {
+    fn stop(v: u64) -> Never;
+}
+
+effect Search {
+    fn found(v: u64) -> bool;
+    fn step(v: u64) -> u64;
+}
+
+copy struct Scale {
+    by: u64,
+    extra: u64,
+}
+
+enum Tree {
+    Leaf(u64),
+    Node(Box[Tree], Box[Tree]),
+}
+
+const TREE_DEPTH: u64 = 5;
+const TREE_ROUNDS: u64 = 50;
+const SEARCH_ROUNDS: u64 = 40;
+
+fn sum(n: u64) -> u64 eff [Tick] {
+    if n == 0 {
+        0
+    } else {
+        let first = Tick::tick(n);
+        first +% sum(n -% 1)
+    }
+}
+
+fn even(n: u64) -> u64 eff [Tick] {
+    if n == 0 { 0 } else { odd(n -% 1) }
+}
+
+fn odd(n: u64) -> u64 eff [Tick] {
+    let first = Tick::tick(n);
+    if n == 0 { first } else { first +% even(n -% 1) }
+}
+
+// A perform whose argument recurses, beside a local of a captured name.
+fn nested(n: u64) -> u64 eff [Tick] {
+    if n == 0 {
+        0
+    } else {
+        let step = n;
+        Tick::tick(nested(n -% 1)) +% Tick::tick(step)
+    }
+}
+
+fn weighted(n: u64, inout total: u64) eff [Note] {
+    if n != 0 {
+        total = total +% n *% Note::weigh();
+        Note::note(n);
+        weighted(n -% 1, inout total);
+    }
+}
+
+fn checked(n: u64) -> u64 eff [Tick, Fail[u64]] {
+    if n == 0 {
+        Fail::raise(7)
+    } else {
+        let first = Tick::tick(n);
+        first +% checked(n -% 1)
+    }
+}
+
+fn build(depth: u64) -> Tree eff [Alloc] {
+    if depth == 0 {
+        Tree::Leaf(1)
+    } else {
+        Tree::Node(Box::new(build(depth -% 1)), Box::new(build(depth -% 1)))
+    }
+}
+
+fn leaves(sink tree: Tree) -> u64 eff [Tick] {
+    match tree {
+        Tree::Leaf(v) => Tick::tick(v),
+        Tree::Node(a, b) => match a {
+            Box(left) => match b {
+                Box(right) => leaves(sink left) +% leaves(sink right),
+            },
+        },
+    }
+}
+
+fn descend(n: u64) -> u64 eff [Stop] {
+    if n == 0 {
+        Stop::stop(9)
+    } else {
+        n +% descend(n -% 1)
+    }
+}
+
+fn hunt(n: u64, goal: u64) -> u64 eff [Search] {
+    if n == goal {
+        if Search::found(n) { 1 } else { 2 }
+    } else if n == 0 {
+        0
+    } else {
+        let at = Search::step(n);
+        at +% hunt(n -% 1, goal)
+    }
+}
+
+fn odd_after(n: u64) -> u64 eff [Stop] {
+    if n == 0 {
+        Stop::stop(0)
+    } else {
+        even_after(n -% 1)
+    }
+}
+
+fn even_after(n: u64) -> u64 eff [Stop] {
+    if n == 0 {
+        Stop::stop(1)
+    } else {
+        odd_after(n -% 1)
+    }
+}
+
+fn search(sink tree: Tree, goal: u64) -> u64 eff [Stop] {
+    match tree {
+        Tree::Leaf(v) => {
+            if v == goal {
+                Stop::stop(v)
+            }
+            0
+        },
+        Tree::Node(a, b) => match a {
+            Box(left) => match b {
+                Box(right) => search(sink left, goal) +% search(sink right, goal),
+            },
+        },
+    }
+}
+
+fn numbered(depth: u64, id: u64) -> Tree eff [Alloc] {
+    if depth == 0 {
+        Tree::Leaf(id)
+    } else {
+        let left = numbered(depth -% 1, id *% 2);
+        let right = numbered(depth -% 1, id *% 2 +% 1);
+        Tree::Node(Box::new(sink left), Box::new(sink right))
+    }
+}
+
+fn captured_scalar() -> bool {
+    let step: u64 = 3;
+    let got = handle Tick in {
+        sum(4)
+    } with {
+        return x => x,
+        tick(v, k) => k(v +% step),
+    };
+    got == 22
+}
+
+// The clause reads what `step` held when the handler was entered.
+fn captured_before_a_write() -> bool {
+    let mut step: u64 = 3;
+    let got = handle Tick in {
+        step = 100;
+        sum(4)
+    } with {
+        return x => x,
+        tick(v, k) => k(v +% step),
+    };
+    got == 22 && step == 100
+}
+
+fn mutual_and_direct() -> bool {
+    let got = handle Tick in {
+        let first = Tick::tick(100);
+        first +% even(6)
+    } with {
+        return x => x +% 1,
+        tick(v, k) => k(v *% 2),
+    };
+    got == 219
+}
+
+fn nested_performs() -> bool {
+    let step: u64 = 100;
+    let got = handle Tick in {
+        nested(3)
+    } with {
+        return x => x,
+        tick(v, k) => {
+            if v > 100 {
+                k(v *% 2 +% step)
+            } else {
+                match v {
+                    0 => k(step),
+                    _ => k(v *% 2 +% step),
+                }
+            }
+        },
+    };
+    got == 1422
+}
+
+fn two_operations(scale: Scale) -> bool {
+    let mut total: u64 = 0;
+    handle Note in {
+        weighted(3, inout total)
+    } with {
+        return _ => (),
+        note(_, k) => k(()),
+        weigh(k) => k(scale.by +% scale.extra),
+    };
+    total == 18
+}
+
+fn two_handlers() -> bool {
+    let ten: u64 = 10;
+    let plain = handle Tick in {
+        sum(3)
+    } with {
+        return x => x,
+        tick(v, k) => k(v),
+    };
+    let scaled = handle Tick in {
+        sum(3)
+    } with {
+        return x => x,
+        tick(v, k) => k(v *% ten),
+    };
+    plain +% scaled == 66
+}
+
+fn failing_recursion() -> bool {
+    let got = handle Fail[u64] in {
+        handle Tick in {
+            checked(4)
+        } with {
+            return x => x,
+            tick(v, k) => k(v),
+        }
+    } with {
+        return x => x,
+        raise(e, _) => e,
+    };
+    got == 7
+}
+
+fn owned_trees() -> bool eff [Alloc] {
+    let by: u64 = 3;
+    let mut all: u64 = 0;
+    for _round in 0..TREE_ROUNDS {
+        let tree = build(TREE_DEPTH);
+        let got = handle Tick in {
+            leaves(sink tree)
+        } with {
+            return x => x,
+            tick(v, k) => k(v *% by),
+        };
+        all = all +% got;
+    }
+    all == 4800
+}
+
+// The abort leaves every frame, and the return clause does not apply.
+fn abandons_the_recursion() -> bool {
+    let bonus: u64 = 100;
+    let got = handle Stop in {
+        descend(4)
+    } with {
+        return x => x +% 1000,
+        stop(v, _) => v +% bonus,
+    };
+    got == 109
+}
+
+fn aborts_or_returns(goal: u64) -> u64 {
+    let scale: u64 = 10;
+    handle Search in {
+        hunt(6, goal)
+    } with {
+        return x => x +% 1000,
+        found(v, _) => v *% 100,
+        step(v, k) => k(v *% scale),
+    }
+}
+
+fn mixes_clauses() -> bool {
+    aborts_or_returns(3) == 300 && aborts_or_returns(9) == 1210
+}
+
+// The handled body drops the recursion's value.
+fn drops_the_value(n: u64) -> u64 {
+    handle Stop in {
+        let _ = even_after(n);
+        7
+    } with {
+        return x => x,
+        stop(v, _) => v,
+    }
+}
+
+fn aborts_across_two_functions() -> bool {
+    drops_the_value(10) == 1 && drops_the_value(7) == 0
+}
+
+// The abort drops the trees the frames between still own.
+fn abandons_owned_trees() -> bool eff [Alloc] {
+    let mut all: u64 = 0;
+    for i in 0..SEARCH_ROUNDS {
+        let tree = numbered(TREE_DEPTH, 1);
+        let got = handle Stop in {
+            search(sink tree, 32 +% i)
+        } with {
+            return x => x,
+            stop(v, _) => v,
+        };
+        all = all +% got;
+    }
+    all == 1520
+}
+
+pub fn main() -> u64 eff [Alloc] {
+    if !captured_scalar() {
+        return 1;
+    }
+    if !captured_before_a_write() {
+        return 2;
+    }
+    if !mutual_and_direct() {
+        return 3;
+    }
+    if !nested_performs() {
+        return 4;
+    }
+    if !two_operations(Scale { by: 2, extra: 1 }) {
+        return 5;
+    }
+    if !two_handlers() {
+        return 6;
+    }
+    if !failing_recursion() {
+        return 7;
+    }
+    if !owned_trees() {
+        return 8;
+    }
+    if !abandons_the_recursion() {
+        return 9;
+    }
+    if !mixes_clauses() {
+        return 10;
+    }
+    if !aborts_across_two_functions() {
+        return 11;
+    }
+    if !abandons_owned_trees() {
+        return 12;
+    }
+    0
+}

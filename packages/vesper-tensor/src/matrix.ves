@@ -344,6 +344,20 @@ pub fn decode_buffer() -> ChunkSeq[u32] {
     words(DECODE_ELEMENTS)
 }
 
+// A decode buffer for `matmul` on matrices of up to `cols` columns, which also
+// serves every use of `decode_buffer`. With room for `ROW_BLOCK` whole rows,
+// `matmul` sums them together.
+pub fn matmul_buffer(cols: u64) -> ChunkSeq[u32] eff [Fail[ArithOverflow]] {
+    let block = ROW_BLOCK * cols;
+    words(
+        if block > DECODE_ELEMENTS {
+            block
+        } else {
+            DECODE_ELEMENTS
+        }
+    )
+}
+
 // FP32 payloads need no decode buffer: these kernels read two elements at a
 // time from the payload's bytes. Each row is summed in the order of
 // `dot_chunk` for the same kernel.
@@ -466,14 +480,13 @@ fn f32_row_wide(in row: Slice[u8], in x: Slice[f32]) -> f32
     }
 }
 
-// `f32_row_vector` for two consecutive rows at once. Reading two rows keeps two
-// streams of memory going, which matters once a matrix outgrows the caches.
-// Returns the bits of the first row's sum in the low half and of the second's
-// in the high half.
-fn f32_pair_vector(in rows: Slice[u8], in x: Slice[f32]) -> u64
+// `f32_row_vector` for two rows at once, the second `stride` bytes after the
+// first. Reading two rows keeps two streams of memory going, which matters once
+// a matrix outgrows the caches. Returns the bits of the first row's sum in the
+// low half and of the second's in the high half.
+fn f32_pair_vector(in rows: Slice[u8], stride: u64, in x: Slice[f32]) -> u64
     eff [Isa[Baseline128], Fail[ArithOverflow], Fail[RuntimeError]] {
     let n = x.len();
-    let stride = F32_BYTES *% n;
     let mut low0 = Vec::splat[f32, 4](0.0);
     let mut high0 = Vec::splat[f32, 4](0.0);
     let mut low1 = Vec::splat[f32, 4](0.0);
@@ -512,7 +525,7 @@ fn pack_pair(first: f32, second: f32) -> u64 {
 fn f32_pair_wide(in rows: Slice[u8], in x: Slice[f32]) -> u64
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     if Isa::supported[Baseline128]() {
-        f32_pair_vector(in rows, in x)
+        f32_pair_vector(in rows, F32_BYTES *% x.len(), in x)
     } else {
         let stride = F32_BYTES *% x.len();
         pack_pair(
@@ -540,12 +553,12 @@ pub copy struct RowBlock {
     pub r3: f32,
 }
 
-// Four rows by the scalar kernel at once. A row's sum is a chain of dependent
-// additions, so four independent rows run in the time of about one.
-fn f32_rows_scalar(in rows: Slice[u8], in x: Slice[f32]) -> RowBlock
+// Four rows by the scalar kernel at once, each `stride` bytes after the one
+// before. A row's sum is a chain of dependent additions, so four independent
+// rows run in the time of about one.
+fn f32_rows_scalar(in rows: Slice[u8], stride: u64, in x: Slice[f32]) -> RowBlock
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
     let n = x.len();
-    let stride = F32_BYTES *% n;
     let two_rows = 2 *% stride;
     let three_rows = 3 *% stride;
     let mut s0: f32 = 0.0;
@@ -600,7 +613,7 @@ fn f32_block(kernel: Kernel, in rows: Slice[u8], in x: Slice[f32]) -> RowBlock
             r3: from_bits_f32(wrapping_u32(bit_shr(back, WORD_BITS))),
         }
     } else {
-        f32_rows_scalar(in rows, in x)
+        f32_rows_scalar(in rows, F32_BYTES *% x.len(), in x)
     }
 }
 
@@ -619,6 +632,127 @@ fn f32_matvec(kernel: Kernel, in raw: Slice[u8], in x: Slice[f32], inout r#out: 
     }
     for r in count / ROW_BLOCK * ROW_BLOCK..count {
         r#out.set(r, f32_row(kernel, in raw[r *% stride..(r +% 1) *% stride], in x));
+    }
+}
+
+// The strided kernels take FP32 rows of `x.len()` elements that start `stride`
+// bytes apart, such as one K/V head of each token of a page: row `t` starts at
+// byte `t * stride` of `rows`.
+
+// `f32_strided_dots` by the lane kernel, two rows at a time.
+fn f32_strided_dots_vector(
+    in rows: Slice[u8],
+    stride: u64,
+    in x: Slice[f32],
+    inout r#out: Slice[f32],
+) eff [Isa[Baseline128], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let width = F32_BYTES *% x.len();
+    let count = r#out.len();
+    for g in u64_zero()..count / PAIR {
+        let t = PAIR *% g;
+        let from = t * stride;
+        let pair = f32_pair_vector(in rows[from..from + stride + width], stride, in x);
+        r#out.set(t, from_bits_f32(wrapping_u32(pair)));
+        r#out.set(t +% 1, from_bits_f32(wrapping_u32(bit_shr(pair, WORD_BITS))));
+    }
+    for t in count / PAIR * PAIR..count {
+        let from = t * stride;
+        r#out.set(t, f32_row_vector(in rows[from..from + width], in x));
+    }
+}
+
+// `out[t] = row t . x`, each row summed in the order of `f32_row` for the same
+// kernel.
+pub fn f32_strided_dots(
+    kernel: Kernel,
+    in rows: Slice[u8],
+    stride: u64,
+    in x: Slice[f32],
+    inout r#out: Slice[f32],
+) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let width = F32_BYTES *% x.len();
+    let count = r#out.len();
+    let mut done: u64 = 0;
+    if !lanes(kernel) {
+        for g in u64_zero()..count / ROW_BLOCK {
+            let t = ROW_BLOCK *% g;
+            let from = t * stride;
+            let take = (ROW_BLOCK - 1) * stride + width;
+            let block = f32_rows_scalar(in rows[from..from + take], stride, in x);
+            r#out.set(t, block.r0);
+            r#out.set(t +% 1, block.r1);
+            r#out.set(t +% 2, block.r2);
+            r#out.set(t +% 3, block.r3);
+        }
+        done = count / ROW_BLOCK * ROW_BLOCK;
+    } else if Isa::supported[Baseline128]() {
+        f32_strided_dots_vector(in rows, stride, in x, inout r#out);
+        done = count;
+    }
+    for t in done..count {
+        let from = t * stride;
+        r#out.set(t, f32_row(kernel, in rows[from..from + width], in x));
+    }
+}
+
+// `out[i] += weight * row[i]`, one rounding of each product and one of each sum.
+fn f32_axpy_scalar(weight: f32, in row: Slice[u8], inout r#out: Slice[f32])
+    eff [Fail[RuntimeError]] {
+    for i in u64_zero()..r#out.len() {
+        let v = from_bits_f32(row.read_u32_le(F32_BYTES *% i));
+        r#out.set(i, r#out[i] + weight * v);
+    }
+}
+
+// `f32_strided_axpy` in vectors: the rows are added to each four elements of
+// `out` in row order, between one load and one store of them. Attention rows
+// are short and many, so the loop over rows is the inner one.
+fn f32_strided_axpy_vector(
+    in weights: Slice[f32],
+    in rows: Slice[u8],
+    stride: u64,
+    inout r#out: Slice[f32],
+) eff [Isa[Baseline128], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = r#out.len();
+    let count = weights.len();
+    for q in u64_zero()..n / VECTOR_LANES {
+        let i = VECTOR_LANES *% q;
+        let mut sum = Vec::load[f32, 4](in r#out, i);
+        let mut at = VECTOR_BYTES *% q;
+        for t in u64_zero()..count {
+            let weight = Vec::splat[f32, 4](weights[t]);
+            sum = Vec::add(sum, Vec::mul(weight, Vec::load[f32, 4](in rows, at)));
+            at = at +% stride;
+        }
+        Vec::store(inout r#out, i, sum);
+    }
+    for i in n / VECTOR_LANES * VECTOR_LANES..n {
+        let mut sum = r#out[i];
+        let mut at = F32_BYTES *% i;
+        for t in u64_zero()..count {
+            sum = sum + weights[t] * from_bits_f32(rows.read_u32_le(at));
+            at = at +% stride;
+        }
+        r#out.set(i, sum);
+    }
+}
+
+// `out[i] += weights[t] * row t[i]` over the `weights.len()` rows in order.
+// Every element is computed the same way with and without vectors.
+pub fn f32_strided_axpy(
+    in weights: Slice[f32],
+    in rows: Slice[u8],
+    stride: u64,
+    inout r#out: Slice[f32],
+) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if Isa::supported[Baseline128]() {
+        f32_strided_axpy_vector(in weights, in rows, stride, inout r#out);
+        return;
+    }
+    let width = F32_BYTES *% r#out.len();
+    for t in u64_zero()..weights.len() {
+        let from = t * stride;
+        f32_axpy_scalar(weights[t], in rows[from..from + width], inout r#out);
     }
 }
 
@@ -681,13 +815,13 @@ fn decode_chunks(
     }
 }
 
-// Adds the products of the first `n` values of each row's chunk of `buf` with
-// `x` to that row's sum, in element order.
-fn sum_chunks(sums: RowBlock, in buf: Slice[u32], in x: Slice[f32], n: u64) -> RowBlock
+// Adds the products of the first `n` values of each row in `buf`, which holds
+// the rows `pitch` values apart, with `x` to that row's sum, in element order.
+fn sum_chunks(sums: RowBlock, in buf: Slice[u32], pitch: u64, in x: Slice[f32], n: u64) -> RowBlock
     eff [Fail[ArithOverflow], Fail[RuntimeError]] {
-    let second = ELEMENT_CHUNK;
-    let third = 2 * ELEMENT_CHUNK;
-    let fourth = 3 * ELEMENT_CHUNK;
+    let second = pitch;
+    let third = 2 * pitch;
+    let fourth = 3 * pitch;
     let row0 = buf[0..n];
     let row1 = buf[second..second + n];
     let row2 = buf[third..third + n];
@@ -726,7 +860,8 @@ fn decoded_block_scalar(
     for c in u64_zero()..full {
         decode_chunks(code, scale, in rows, c * piece, piece, ELEMENT_CHUNK, inout buf);
         let start = c * ELEMENT_CHUNK;
-        sums = sum_chunks(sums, in buf, in x[start..start + ELEMENT_CHUNK], ELEMENT_CHUNK);
+        let xs = x[start..start + ELEMENT_CHUNK];
+        sums = sum_chunks(sums, in buf, ELEMENT_CHUNK, in xs, ELEMENT_CHUNK);
     }
     let at = full * piece;
     if at < stride {
@@ -734,19 +869,14 @@ fn decoded_block_scalar(
         let n = take / width * elements;
         decode_chunks(code, scale, in rows, at, take, n, inout buf);
         let start = full * ELEMENT_CHUNK;
-        sums = sum_chunks(sums, in buf, in x[start..start + n], n);
+        sums = sum_chunks(sums, in buf, ELEMENT_CHUNK, in x[start..start + n], n);
     }
     sums
 }
 
-// The four values of a decode buffer from `at`, as FP32.
-fn decoded_lanes(in values: Slice[u32], at: u64) -> Vec[f32, 4]
-    eff [Isa[Baseline128], Fail[RuntimeError]] {
-    Vec::from_bits(Vec::load[u32, 4](in values, at))
-}
-
 // The lane kernel's block, a row's lanes 0 to 3 in one vector and 4 to 7 in
-// another. Only the last chunk of a row has a tail.
+// another. Only the last chunk of a row has a tail. The loads are written out in
+// the loop, where the compiler checks their range once ahead of it.
 fn decoded_block_vector(
     format: WeightFormat,
     scale: f32,
@@ -794,14 +924,26 @@ fn decoded_block_vector(
             let j = i +% VECTOR_LANES;
             let x_low = Vec::load[f32, 4](in xs, i);
             let x_high = Vec::load[f32, 4](in xs, j);
-            low0 = Vec::add(low0, Vec::mul(decoded_lanes(in row0, i), x_low));
-            high0 = Vec::add(high0, Vec::mul(decoded_lanes(in row0, j), x_high));
-            low1 = Vec::add(low1, Vec::mul(decoded_lanes(in row1, i), x_low));
-            high1 = Vec::add(high1, Vec::mul(decoded_lanes(in row1, j), x_high));
-            low2 = Vec::add(low2, Vec::mul(decoded_lanes(in row2, i), x_low));
-            high2 = Vec::add(high2, Vec::mul(decoded_lanes(in row2, j), x_high));
-            low3 = Vec::add(low3, Vec::mul(decoded_lanes(in row3, i), x_low));
-            high3 = Vec::add(high3, Vec::mul(decoded_lanes(in row3, j), x_high));
+            low0 = Vec::add(low0, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row0, i)), x_low));
+            high0 = Vec::add(
+                high0,
+                Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row0, j)), x_high),
+            );
+            low1 = Vec::add(low1, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row1, i)), x_low));
+            high1 = Vec::add(
+                high1,
+                Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row1, j)), x_high),
+            );
+            low2 = Vec::add(low2, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row2, i)), x_low));
+            high2 = Vec::add(
+                high2,
+                Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row2, j)), x_high),
+            );
+            low3 = Vec::add(low3, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row3, i)), x_low));
+            high3 = Vec::add(
+                high3,
+                Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row3, j)), x_high),
+            );
         }
         for i in n / LANES * LANES..n {
             let v = xs[i];
@@ -817,6 +959,74 @@ fn decoded_block_vector(
     sums = Vec::replace(sums, 1, lane_sum(low1, high1, tail1));
     sums = Vec::replace(sums, 2, lane_sum(low2, high2, tail2));
     Vec::replace(sums, 3, lane_sum(low3, high3, tail3))
+}
+
+// `decoded_block_vector` over `ROW_BLOCK` rows of `x.len()` elements that are
+// already decoded, one after another in `rows`.
+fn summed_rows_vector(in rows: Slice[u32], in x: Slice[f32]) -> Vec[f32, 4]
+    eff [Isa[Baseline128], Fail[ArithOverflow], Fail[RuntimeError]] {
+    let n = x.len();
+    let row0 = rows[0..n];
+    let row1 = rows[n..2 * n];
+    let row2 = rows[2 * n..3 * n];
+    let row3 = rows[3 * n..4 * n];
+    let mut low0 = Vec::splat[f32, 4](0.0);
+    let mut high0 = Vec::splat[f32, 4](0.0);
+    let mut low1 = Vec::splat[f32, 4](0.0);
+    let mut high1 = Vec::splat[f32, 4](0.0);
+    let mut low2 = Vec::splat[f32, 4](0.0);
+    let mut high2 = Vec::splat[f32, 4](0.0);
+    let mut low3 = Vec::splat[f32, 4](0.0);
+    let mut high3 = Vec::splat[f32, 4](0.0);
+    for g in u64_zero()..n / LANES {
+        let i = LANES *% g;
+        let j = i +% VECTOR_LANES;
+        let x_low = Vec::load[f32, 4](in x, i);
+        let x_high = Vec::load[f32, 4](in x, j);
+        low0 = Vec::add(low0, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row0, i)), x_low));
+        high0 = Vec::add(high0, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row0, j)), x_high));
+        low1 = Vec::add(low1, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row1, i)), x_low));
+        high1 = Vec::add(high1, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row1, j)), x_high));
+        low2 = Vec::add(low2, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row2, i)), x_low));
+        high2 = Vec::add(high2, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row2, j)), x_high));
+        low3 = Vec::add(low3, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row3, i)), x_low));
+        high3 = Vec::add(high3, Vec::mul(Vec::from_bits(Vec::load[u32, 4](in row3, j)), x_high));
+    }
+    let mut tail0: f32 = 0.0;
+    let mut tail1: f32 = 0.0;
+    let mut tail2: f32 = 0.0;
+    let mut tail3: f32 = 0.0;
+    for i in n / LANES * LANES..n {
+        let v = x[i];
+        tail0 = tail0 + from_bits_f32(row0[i]) * v;
+        tail1 = tail1 + from_bits_f32(row1[i]) * v;
+        tail2 = tail2 + from_bits_f32(row2[i]) * v;
+        tail3 = tail3 + from_bits_f32(row3[i]) * v;
+    }
+    let mut sums = Vec::splat[f32, 4](lane_sum(low0, high0, tail0));
+    sums = Vec::replace(sums, 1, lane_sum(low1, high1, tail1));
+    sums = Vec::replace(sums, 2, lane_sum(low2, high2, tail2));
+    Vec::replace(sums, 3, lane_sum(low3, high3, tail3))
+}
+
+// The products of `ROW_BLOCK` decoded rows with `x`; the caller has checked
+// that the CPU has vectors when `kernel` is the lane kernel.
+fn summed_rows(kernel: Kernel, in rows: Slice[u32], in x: Slice[f32]) -> RowBlock
+    eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if lanes(kernel) {
+        // The vector sums have the bits of the lane kernel's.
+        if Isa::supported[Baseline128]() {
+            let sums = summed_rows_vector(in rows, in x);
+            return RowBlock {
+                r0: Vec::extract(sums, 0),
+                r1: Vec::extract(sums, 1),
+                r2: Vec::extract(sums, 2),
+                r3: Vec::extract(sums, 3),
+            };
+        }
+    }
+    let zero = RowBlock { r0: 0.0, r1: 0.0, r2: 0.0, r3: 0.0 };
+    sum_chunks(zero, in rows, x.len(), in x, x.len())
 }
 
 // `row_dot` of the `ROW_BLOCK` rows of a payload that needs decoding, with a
@@ -938,9 +1148,46 @@ fn matvec_raw(
     }
 }
 
+// `matmul_raw` of the whole groups of `ROW_BLOCK` rows of a payload that needs
+// decoding: each group is decoded once, whole rows side by side in `buf`, and
+// summed with every vector.
+fn matmul_blocks(
+    format: WeightFormat,
+    rows: u64,
+    cols: u64,
+    scale: f32,
+    in raw: Slice[u8],
+    kernel: Kernel,
+    in xs: Slice[f32],
+    inout r#out: Slice[f32],
+    n: u64,
+    inout buf: Slice[u32],
+) eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    let code = format_code(format);
+    let stride = raw.len() / rows;
+    for g in u64_zero()..rows / ROW_BLOCK {
+        let r = ROW_BLOCK *% g;
+        for k in u64_zero()..ROW_BLOCK {
+            let from = (r + k) * stride;
+            let to = k * cols;
+            decode_piece(code, scale, in raw[from..from + stride], inout buf[to..to + cols]);
+        }
+        for t in u64_zero()..n {
+            let block = summed_rows(kernel, in buf, in xs[t * cols..(t + 1) * cols]);
+            let at = t * rows + r;
+            r#out.set(at, block.r0);
+            r#out.set(at + 1, block.r1);
+            r#out.set(at + 2, block.r2);
+            r#out.set(at + 3, block.r3);
+        }
+    }
+}
+
 // Each weight block is decoded once and applied to every one of the
 // `accs.len()` vectors of `xs` (`[n, cols]`), giving `out` (`[n, rows]`); each
 // result is bit-identical to `matvec` on that vector with the same kernel.
+// With a `matmul_buffer` of `cols`, `ROW_BLOCK` rows of a decoded format are
+// summed together.
 fn matmul_raw(
     format: WeightFormat,
     rows: u64,
@@ -982,7 +1229,24 @@ fn matmul_raw(
         }
         return;
     }
-    for r in u64_zero()..rows {
+    let mut first: u64 = 0;
+    let vectors = !lanes(kernel) || Isa::supported[Baseline128]();
+    if vectors && buf.len() >= ROW_BLOCK * cols {
+        matmul_blocks(
+            format,
+            rows,
+            cols,
+            scale,
+            in raw,
+            kernel,
+            in xs,
+            inout r#out,
+            n,
+            inout buf[0..ROW_BLOCK * cols],
+        );
+        first = rows / ROW_BLOCK * ROW_BLOCK;
+    }
+    for r in first..rows {
         for t in u64_zero()..n {
             accs.set(t, dot_zero());
         }
@@ -1244,7 +1508,8 @@ impl Matrix {
         }
     }
 
-    // The batched product of `accs.len()` vectors (caller scratch).
+    // The batched product of `accs.len()` vectors (caller scratch). `buf` is a
+    // `decode_buffer` or, for faster decoded formats, a `matmul_buffer`.
     pub fn matmul(
         in self,
         in file: Slice[u8],

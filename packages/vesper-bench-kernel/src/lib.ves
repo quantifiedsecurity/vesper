@@ -2,23 +2,11 @@
 // Only accept trusted, host-linked compiler artifacts. The compiler must
 // vouch for the symbol and return kind together: dynamic loaders have no
 // way to inspect the signature. Never use client-supplied library paths.
-use @vesper/ffi::{c_str};
-use self::sys::bench_image::{
-    DoubleEntry,
-    KernelImageHandle,
-    RTLD_NOW,
-    SingleEntry,
-    WordEntry,
-    dlclose,
-    dlopen,
-    resolve_double,
-    resolve_single,
-    resolve_word,
-};
+use @vesper/bench-image::{close_image, double_entry, open_image, single_entry, word_entry};
+use @vesper/bench-image::sys::bench_image::{DoubleEntry, KernelImageHandle, SingleEntry, WordEntry};
 
 pub const MAX_RUNS: u64 = 1000000;
 const WORD_BITS: u32 = 64;
-const ABSOLUTE_PATH: u8 = 47;
 
 // The getters of a library built with `vesper build --lib --alloc-stats`
 // (#7866): one no-argument function per word of `vesper_alloc_stats`, which
@@ -104,35 +92,19 @@ pub linear struct Kernel {
 
 fn resolve(in image: KernelImageHandle, in symbol: Slice[u8], kind: ReturnKind) -> Option[Target]
     eff [Ffi[BenchImage]] {
-    let symbol = match c_str(in symbol) {
-        Option::Some(symbol) => symbol,
-        Option::None => return Option::None,
-    };
     match kind {
-        ReturnKind::Word(tag) => match resolve_word(in image, in symbol) {
-            Result::Ok(Option::Some(f)) => Option::Some(Target::WordCall(f, tag)),
-            _ => Option::None,
+        ReturnKind::Word(tag) => match word_entry(in image, in symbol) {
+            Option::Some(f) => Option::Some(Target::WordCall(f, tag)),
+            Option::None => Option::None,
         },
-        ReturnKind::Single => match resolve_single(in image, in symbol) {
-            Result::Ok(Option::Some(f)) => Option::Some(Target::SingleCall(f)),
-            _ => Option::None,
+        ReturnKind::Single => match single_entry(in image, in symbol) {
+            Option::Some(f) => Option::Some(Target::SingleCall(f)),
+            Option::None => Option::None,
         },
-        ReturnKind::Double => match resolve_double(in image, in symbol) {
-            Result::Ok(Option::Some(f)) => Option::Some(Target::DoubleCall(f)),
-            _ => Option::None,
+        ReturnKind::Double => match double_entry(in image, in symbol) {
+            Option::Some(f) => Option::Some(Target::DoubleCall(f)),
+            Option::None => Option::None,
         },
-    }
-}
-
-// The word entry the library exports under `name`, if it does.
-fn getter(in image: KernelImageHandle, in name: Str) -> Option[WordEntry] eff [Ffi[BenchImage]] {
-    let symbol = match c_str(in name.as_bytes()) {
-        Option::Some(symbol) => symbol,
-        Option::None => return Option::None,
-    };
-    match resolve_word(in image, in symbol) {
-        Result::Ok(Option::Some(f)) => Option::Some(f),
-        _ => Option::None,
     }
 }
 
@@ -151,17 +123,9 @@ pub fn load_linked(
     kind: ReturnKind,
     counters: bool,
 ) -> Result[Kernel, KernelError] eff [Ffi[BenchImage]] {
-    if path.try_get(0) != Option::Some(ABSOLUTE_PATH) {
-        return Result::Err(KernelError::ImageUnavailable);
-    }
-    let file = match c_str(in path) {
-        Option::Some(file) => file,
+    let image = match open_image(in path) {
+        Option::Some(handle) => handle,
         Option::None => return Result::Err(KernelError::ImageUnavailable),
-    };
-    let image = match dlopen(in file, RTLD_NOW) {
-        Result::Ok(Option::Some(handle)) => handle,
-        Result::Ok(Option::None) => return Result::Err(KernelError::ImageUnavailable),
-        Result::Err(_) => return Result::Err(KernelError::ImageUnavailable),
     };
     match resolve(in image, in symbol, kind) {
         Option::Some(target) => {
@@ -171,10 +135,10 @@ pub fn load_linked(
             let mut frees = none;
             let mut bytes = none;
             if counters {
-                allocations = getter(in image, in GETTER_ALLOCATIONS);
-                reallocations = getter(in image, in GETTER_REALLOCATIONS);
-                frees = getter(in image, in GETTER_FREES);
-                bytes = getter(in image, in GETTER_BYTES);
+                allocations = word_entry(in image, in GETTER_ALLOCATIONS.as_bytes());
+                reallocations = word_entry(in image, in GETTER_REALLOCATIONS.as_bytes());
+                frees = word_entry(in image, in GETTER_FREES.as_bytes());
+                bytes = word_entry(in image, in GETTER_BYTES.as_bytes());
             }
             let counted = counters
                 && present(allocations)
@@ -193,7 +157,7 @@ pub fn load_linked(
             })
         },
         Option::None => {
-            let _ = dlclose(sink image);
+            let _ = close_image(sink image);
             Result::Err(KernelError::UnknownEntry)
         },
     }
@@ -210,7 +174,7 @@ pub fn unload(sink kernel: Kernel) -> Result[Unit, KernelError] eff [Ffi[BenchIm
         frees: _,
         bytes: _,
     } = kernel;
-    if dlclose(sink image) != 0 {
+    if !close_image(sink image) {
         return Result::Err(KernelError::CloseFailed);
     }
     Result::Ok(())

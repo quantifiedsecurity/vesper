@@ -109,6 +109,7 @@ pub struct TlsClient {
     now_secs: u64,
     chain: ChunkSeq[u8],
     spans: ChunkSeq[u64],
+    refused: bool,
     host_cert: ChunkSeq[u8],
     public_key: ChunkSeq[u8],
     alpn: ChunkSeq[u8],
@@ -152,6 +153,7 @@ fn start(
         now_secs: 0,
         chain: ChunkSeq::new[u8](),
         spans: ChunkSeq::new[u64](),
+        refused: false,
         host_cert: copy_bytes(in cert),
         public_key: copy_bytes(in key),
         alpn: copy_bytes(in alpn),
@@ -217,6 +219,7 @@ pub fn tls_idle() -> TlsClient {
         now_secs: 0,
         chain: ChunkSeq::new[u8](),
         spans: ChunkSeq::new[u64](),
+        refused: false,
         host_cert: ChunkSeq::new[u8](),
         public_key: ChunkSeq::new[u8](),
         alpn: ChunkSeq::new[u8](),
@@ -393,6 +396,7 @@ fn process_message(
         private,
         public_key,
         recv,
+        refused,
         send,
         spans,
         transcript,
@@ -463,10 +467,12 @@ fn process_message(
                 client.now_secs,
                 cv.scheme,
             );
-            client.chain.clear();
+            // A refused chain stays for `tls_refused_chain`.
             if client.public_key.try_get(0) == Option::None {
+                client.refused = true;
                 Fail::raise(TlsError::CertificateMismatch);
             }
+            client.chain.clear();
         }
         let valid = verify_certificate(
             cv.scheme,
@@ -720,6 +726,25 @@ pub fn tls_close(inout client: TlsClient) eff [Ffi[Crypto], Fail[TlsError]] {
         };
     }
     retire(inout client);
+}
+
+// The server certificates a client received and did not accept, leaf first:
+// their DER in `der`, with each one's start and end in `spans`. Both are empty
+// when the client accepted the chain or never received one.
+pub fn tls_refused_chain(
+    in client: TlsClient,
+    inout der: ChunkSeq[u8],
+    inout spans: ChunkSeq[u64],
+) {
+    der.clear();
+    spans.clear();
+    if !client.refused {
+        return;
+    }
+    der.extend(in client.chain.as_slice());
+    for i in 0..client.spans.len() {
+        spans.push(client.spans.try_get(i).unwrap_or(0));
+    }
 }
 
 // Add every CERTIFICATE block of a PEM bundle as a trust anchor. Report how

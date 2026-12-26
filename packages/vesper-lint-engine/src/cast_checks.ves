@@ -1,0 +1,129 @@
+// The checks of L0621 for casts that change nothing or cannot fail. A written
+// cast is a unary operation named by its kind and target.
+use @vesper/ast::{Ast, EX_UNARY, ExprNode, expr_at, none};
+use @vesper/check-data::types::TyKind;
+use @vesper/check-lower-input::{LintWorld, lint_name_bytes};
+use @vesper/lint::checks::{CheckedRule, FlowCheck, check_id};
+
+use self::idioms::{IdiomFinding, add_finding};
+
+// The operation each cast lowers to, before its target's name.
+const WIDENING: Str = "widen_";
+const WRAPPING: Str = "wrapping_";
+const CHECKED: Str = "narrow_";
+const SATURATING: Str = "saturating$";
+
+pub fn cast_checks(
+    in ast: Ast,
+    in world: LintWorld,
+    e: ExprNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    if e.kind != EX_UNARY {
+        return;
+    }
+    let op = lint_name_bytes(in ast, e.a);
+    let checked = starts_with(in op.as_slice(), in CHECKED);
+    let start = if checked {
+        CHECKED.as_bytes().len()
+    } else if starts_with(in op.as_slice(), in WIDENING) {
+        WIDENING.as_bytes().len()
+    } else if starts_with(in op.as_slice(), in WRAPPING) {
+        WRAPPING.as_bytes().len()
+    } else if starts_with(in op.as_slice(), in SATURATING) {
+        SATURATING.as_bytes().len()
+    } else {
+        return;
+    };
+    let target = op[start..op.len()];
+    let operand = expr_at(in ast, e.b);
+    let ty = world.l.ctx.world.expr_type(widen_u64(operand.start), widen_u64(operand.end));
+    if ty == none() {
+        return;
+    }
+    let node = world.l.ctx.types.node(ty);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return;
+    }
+    if checked {
+        let from = width_of_symbol(in world, node.name);
+        let to = width_of(in target);
+        if fits(from, to) {
+            report(inout r#out, FlowCheck::UnnecessaryFallibleConversions, fi, e);
+        }
+    } else if world.l.ctx.names.spells(node.name, in target) {
+        report(inout r#out, FlowCheck::UnnecessaryCast, fi, e);
+    }
+}
+
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let wanted = prefix.as_bytes();
+    text.len() > wanted.len() && text[0..wanted.len()].eq(in wanted)
+}
+
+// An integer type's width in bits, negative for a signed type, 0 for any other
+// name.
+fn width_of(in name: Slice[u8]) -> i64 {
+    for i in 0..INTEGER_TYPES {
+        if name.eq(in integer_name(i).as_bytes()) {
+            return integer_width(i);
+        }
+    }
+    0
+}
+
+fn width_of_symbol(in world: LintWorld, symbol: u32) -> i64 {
+    for i in 0..INTEGER_TYPES {
+        if world.l.ctx.names.spells(symbol, in integer_name(i).as_bytes()) {
+            return integer_width(i);
+        }
+    }
+    0
+}
+
+const INTEGER_TYPES: u64 = 10;
+
+fn integer_name(i: u64) -> Str {
+    match i {
+        0 => "u8",
+        1 => "u16",
+        2 => "u32",
+        3 => "u64",
+        4 => "u128",
+        5 => "i8",
+        6 => "i16",
+        7 => "i32",
+        8 => "i64",
+        _ => "i128"
+    }
+}
+
+fn integer_width(i: u64) -> i64 {
+    match i {
+        0 => 8,
+        1 => 16,
+        2 => 32,
+        3 => 64,
+        4 => 128,
+        5 => -8,
+        6 => -16,
+        7 => -32,
+        8 => -64,
+        _ => -128
+    }
+}
+
+// Whether every value of the width `from` is a value of the width `to`.
+fn fits(from: i64, to: i64) -> bool {
+    if from > 0 {
+        (to > 0 && from <= to) || (to < 0 && from < 0 -% to)
+    } else {
+        from < 0 && to < 0 && to <= from
+    }
+}
+
+fn report(inout r#out: ChunkSeq[IdiomFinding], slot: u64, fi: u64, e: ExprNode) {
+    let code = check_id(CheckedRule::RedundantFlow, slot);
+    add_finding(inout r#out, code, fi, widen_u64(e.start), widen_u64(e.end), 0);
+}
